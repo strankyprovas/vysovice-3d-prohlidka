@@ -48,7 +48,7 @@
 <div id="roomname"></div>
 
 <div id="loader">
-  <div class="h">Moderní bungalov 4+kk</div>
+  <div class="h">Domy Výšovice · vzorový dům PP05</div>
   <div class="bar"><i id="lbar"></i></div>
   <div class="t" id="ltxt">Načítám scénu…</div>
 </div>
@@ -239,22 +239,25 @@ const SUN_CENTER = new THREE.Vector3(M(2000), 0, -M(3000));
 sun.target.position.copy(SUN_CENTER);
 
 function setSun(hour) {
-  // simple solar model for Brno in June
-  const t = (hour - 13.2) / 12 * Math.PI;           // hour angle
-  const elev = Math.max(0.03, Math.cos(t) * 1.06 - 0.12); // radians-ish elevation
-  const az = Math.PI + t * 1.35;                    // 180° = south at noon
-  const dir = new THREE.Vector3(Math.sin(az) * Math.cos(elev), Math.sin(elev), Math.cos(az) * Math.cos(elev));
-  // plan north = -z in three; south = +z. az measured from north clockwise -> x = sin, z = -cos
-  dir.set(Math.sin(az) * Math.cos(elev), Math.sin(elev), -Math.cos(az) * Math.cos(elev));
+  // simple solar model for central Moravia in June; plan "north" is rotated 31° west of true north
+  const t = (hour - 13.2) / 12 * Math.PI;
+  const elevRaw = Math.cos(t) * 1.06 - 0.12;
+  const elev = Math.max(-0.12, elevRaw);
+  const az = Math.PI + t * 1.35 + 0.541;
+  const dir = new THREE.Vector3(Math.sin(az) * Math.cos(elev), Math.sin(elev), -Math.cos(az) * Math.cos(elev));
   sun.position.copy(SUN_CENTER).addScaledVector(dir, 70);
   su.sunPosition.value.copy(dir);
-  const low = THREE.MathUtils.clamp(1 - elev / 0.6, 0, 1);
+  const night = THREE.MathUtils.smoothstep(hour, 19.6, 21.2);
+  const e = Math.max(0.02, elev);
+  const low = THREE.MathUtils.clamp(1 - e / 0.6, 0, 1);
   sun.color.setRGB(1, 0.93 - low * 0.25, 0.84 - low * 0.45);
-  sun.intensity = 3.2 * THREE.MathUtils.clamp(elev * 3, 0.15, 1);
-  hemi.intensity = 0.18 + 0.25 * THREE.MathUtils.clamp(elev * 2, 0, 1);
-  renderer.toneMappingExposure = 0.78 + 0.25 * THREE.MathUtils.clamp(elev * 2, 0, 1);
-  scene.fog.color.setRGB(0.78 - low * 0.03, 0.84 - low * 0.12, 0.92 - low * 0.26);
-  if (window.__onSun) window.__onSun(low, elev);
+  sun.intensity = 3.2 * THREE.MathUtils.clamp(elevRaw * 3, 0, 1);
+  hemi.intensity = (0.18 + 0.25 * THREE.MathUtils.clamp(e * 2, 0, 1)) * (1 - night * 0.75);
+  hemi.color.setRGB(0.86 - night * 0.5, 0.91 - night * 0.45, 0.96 - night * 0.2);
+  renderer.toneMappingExposure = (0.78 + 0.25 * THREE.MathUtils.clamp(e * 2, 0, 1)) * (1 - night * 0.35);
+  scene.fog.color.setRGB((0.78 - low * 0.03) * (1 - night * 0.85), (0.84 - low * 0.12) * (1 - night * 0.82), (0.92 - low * 0.26) * (1 - night * 0.7));
+  if (window.__onSun) window.__onSun(low, e, night);
+  if (window.__night) window.__night(night);
 }
 setSun(15);
 
@@ -466,7 +469,7 @@ ground.material.needsUpdate = true;
 }
 function followSky() { sky.position.set(camera.position.x, 0, camera.position.z); clouds.position.set(camera.position.x, -40, camera.position.z); }
 
-window.__onSun = (low, elev) => { cloudMat.color.setRGB(1, 1 - low * 0.12, 1 - low * 0.25).multiplyScalar(0.75 + 0.3 * Math.min(1, elev * 2)); };
+window.__onSun = (low, elev, night = 0) => { cloudMat.color.setRGB(1, 1 - low * 0.12, 1 - low * 0.25).multiplyScalar((0.75 + 0.3 * Math.min(1, elev * 2)) * (1 - night * 0.9)); };
 window.__onSun(0.2, 0.6);
 // ---------- vegetation ----------
 const leafMats = {};
@@ -1288,6 +1291,172 @@ var useAO = (typeof useAO === "boolean") ? useAO : !isTouch;
 function draw() { followSky(); if (composer && useAO) composer.render(); else renderer.render(scene, camera); }
 addEventListener('resize', () => { if (composer) composer.setSize(innerWidth, innerHeight); });
 
+// ================= FEATURES: minimap, room info, variants, night, guided tour =================
+const NORTH_OFFSET = 31 * Math.PI / 180; // plan "up" points 31° west of true north (situace)
+// ---------- room data (plan mm) ----------
+const ROOMS = [
+  { n: 'Obytný prostor s kuchyní', a: '36,02 m²', r: [[500, 500, 5798, 5417], [500, 5417, 3350, 8500]], d: 'Kuchyňský kout do U, jídelna a obývák s terasovými dveřmi do zahrady. Podlaha PVC Gerflor Texline (dekor dřeva) s podlahovým topením, bílé soklové lišty.' },
+  { n: 'Ložnice', a: '16,39 m²', r: [[3465, 5532, 8951, 8500]], d: 'Okno do zahrady, šatní skříň, místo pro manželskou postel 180 × 200 cm. Podlaha PVC Gerflor Texline.' },
+  { n: 'Koupelna', a: '7,51 m²', r: [[9055, 5532, 11538, 8500]], d: 'Vana CLIVIA 170 × 70 cm, dvojumyvadlo Geberit Smyle Square 120 cm, baterie Grohe BauLoop, koupelnový radiátor. Obklad a dlažba RAKO Extra šedá (20 × 60 a 30 × 30 cm).' },
+  { n: 'Technická místnost + WC', a: '3,99 m²', r: [[11689, 6225, 13500, 8500]], d: 'Závěsné WC Geberit Selnova Square, umývátko, tepelné čerpadlo vzduch/voda se zásobníkem TUV 250 l, místo pro pračku a sušičku.' },
+  { n: 'Zádveří', a: '3,37 m²', r: [[11689, 4320, 13500, 6168]], d: 'Vstup od krytého stání, místo pro botník a věšák. Dlažba RAKO.' },
+  { n: 'Chodba', a: '6,24 m²', r: [[5937, 4320, 11538, 5417]], d: 'Propojuje obývací část s pokoji, ložnicí a koupelnou. Bílé dveře Sepos s nerezovými klikami.' },
+  { n: 'Pokoj', a: '13,08 m²', r: [[6260, 500, 10129, 4170]], d: 'Dětský pokoj nebo pracovna s oknem do ulice, vestavná skříň. Podlaha PVC Gerflor Texline.' },
+  { n: 'Pokoj', a: '13,08 m²', r: [[10245, 500, 13500, 4170]], d: 'Druhý pokoj s oknem do ulice a vestavnou skříní.' },
+  { n: 'Terasa s pergolou', a: '', r: [[-3500, 300, 0, 4250]], d: 'Terasa před obývákem s pergolou a plachtou. Na vizualizaci s ratanovým posezením.' },
+  { n: 'Kryté stání pro 2 auta', a: '6 × 5 m', r: [[8000, 9000, 14000, 14000]], d: 'Přístřešek s poloprůhlednou střechou a dřevěnými lamelami, příjezd ze zatravňovací dlažby.' },
+  { n: 'Wellness zahrada', a: '', r: [[-12600, -5300, -6700, -700]], d: 'Ukázka možné úpravy zahrady: vířivka na dřevěném podestu s lehátky (není součástí standardu).' },
+];
+const STANDARD = 'Stavba na klíč: TČ vzduch/voda, rekuperace, FV ohřev vody, zelená střecha, venkovní screenové rolety, zdivo HELUZ.';
+function roomAt(X, Y) { for (const rm of ROOMS) for (const [a, b, c, d] of rm.r) if (X > a && X < c && Y > b && Y < d) return rm; return null; }
+
+// ---------- UI markup ----------
+const css = document.createElement('style'); css.textContent = `
+  #mini { position:fixed; right:14px; bottom:62px; padding:8px; z-index:5; width:236px; }
+  #mini canvas { display:block; width:220px; height:150px; border-radius:8px; cursor:crosshair; }
+  #mini .mh { display:flex; justify-content:space-between; align-items:center; font-size:11.5px; color:var(--muted); margin:0 2px 6px; }
+  #info { position:fixed; left:14px; top:120px; width:300px; padding:12px 14px; z-index:5; transition:opacity .35s; }
+  #info h3 { margin:0 0 2px; font-size:15px; } #info .a { color:var(--accent); font-size:12.5px; font-weight:600; }
+  #info p { margin:6px 0 0; font-size:12.5px; line-height:1.5; color:var(--muted); } #info .s { font-size:11px; opacity:.8; }
+  #cfg { display:none; flex-direction:column; gap:7px; padding:4px; } #cfg.open { display:flex; }
+  #cfg .row { font-size:11.5px; color:var(--muted); } #cfg .sw { display:flex; gap:6px; margin-top:4px; flex-wrap:wrap; }
+  #cfg .sw i { width:24px; height:24px; border-radius:6px; border:2px solid rgba(255,255,255,.2); cursor:pointer; display:block; }
+  #cfg .sw i.on { border-color:var(--accent); box-shadow:0 0 0 2px rgba(217,179,124,.35); }
+  #tourBar { position:fixed; top:14px; left:50%; transform:translateX(-50%); padding:8px 14px; font-size:13px; z-index:6; display:none; }
+  @media (max-width: 760px) { #mini { display:none; } #info { top:auto; bottom:110px; width:calc(100vw - 200px); left:10px; } #info p { display:none; } }
+`; document.head.appendChild(css);
+const tools = document.getElementById('tools');
+tools.insertAdjacentHTML('beforeend', `
+  <button id="tourBtn">▶ Automatická prohlídka</button>
+  <button id="cfgBtn">🎨 Varianty provedení</button>
+  <div id="cfg">
+    <div class="row">Fasáda<div class="sw" data-k="fas"></div></div>
+    <div class="row">Podlaha<div class="sw" data-k="flo"></div></div>
+    <div class="row">Kuchyňská dvířka<div class="sw" data-k="kit"></div></div>
+  </div>`);
+document.getElementById('sun').max = '23';
+document.querySelector('#tools label').firstChild.textContent = 'Denní doba (večer = světla) ';
+document.body.insertAdjacentHTML('beforeend', `<div id="mini" class="panel"><div class="mh"><span id="mapT">Půdorys · klikněte pro přesun</span><span id="mapN">S ↑</span></div><canvas id="map" width="440" height="300"></canvas></div>
+  <div id="info" class="panel" style="opacity:0"></div><div id="tourBar" class="panel">Automatická prohlídka · pohnutím ji zastavíte</div>`);
+
+// ---------- variants ----------
+const VARS = {
+  fas: [['Bílá', 0xffffff], ['Světle šedá', 0xd9dad6], ['Pískově béžová', 0xe8dcc6], ['Antracitová', 0x6b6e70]],
+  flo: [['Světlý dub', 0xffffff], ['Medový dub', 0xe2b98d], ['Šedý dub', 0xbab6b0], ['Ořech', 0x9c7356]],
+  kit: [['Šedobéžová', 0xcfc6bc], ['Bílá', 0xf2f1ee], ['Šalvějová', 0xa9b39c], ['Antracit', 0x4a4d50]],
+};
+const applyVar = { fas: c => V.renderWhite.color.setHex(c), flo: c => V.oak.color.setHex(c), kit: c => { V.taupe.color.setHex(c); V.taupeLight.color.set(c).lerp(new THREE.Color(0xffffff), 0.18); } };
+document.querySelectorAll('#cfg .sw').forEach(el => { const k = el.dataset.k; VARS[k].forEach(([name, c], i) => { const s = document.createElement('i'); s.title = name; s.style.background = '#' + new THREE.Color(c).multiply(new THREE.Color(k === 'flo' ? 0xd6b48e : 0xffffff)).getHexString(); if (!i) s.classList.add('on'); s.onclick = (e) => { e.stopPropagation(); applyVar[k](c); el.querySelectorAll('i').forEach(x => x.classList.toggle('on', x === s)); }; el.appendChild(s); }); });
+document.getElementById('cfgBtn').onclick = (e) => { e.stopPropagation(); document.getElementById('cfg').classList.toggle('open'); };
+
+// ---------- minimap ----------
+const mapC = document.getElementById('map'), mctx = mapC.getContext('2d');
+const VIEWS = { house: [-4200, -900, 16200, 13000], site: [-19000, -10000, 22000, 18000] };
+function mapView() { const X = pos.x * 1000, Y = -pos.z * 1000; return (X > -4200 && X < 16200 && Y > -900 && Y < 14000) ? 'house' : 'site'; }
+function toMap(v, X, Y) { const [x0, y0, x1, y1] = VIEWS[v]; const s = Math.min(440 / (x1 - x0), 300 / (y1 - y0)); const ox = (440 - (x1 - x0) * s) / 2, oy = (300 - (y1 - y0) * s) / 2; return [ox + (X - x0) * s, 300 - oy - (Y - y0) * s, s]; }
+function fromMap(v, px, py) { const [x0, y0, x1, y1] = VIEWS[v]; const s = Math.min(440 / (x1 - x0), 300 / (y1 - y0)); const ox = (440 - (x1 - x0) * s) / 2, oy = (300 - (y1 - y0) * s) / 2; return [x0 + (px - ox) / s, y0 + (300 - oy - py) / s]; }
+const mapBg = {};
+for (const v of ['house', 'site']) {
+  const c = document.createElement('canvas'); c.width = 440; c.height = 300; const g = c.getContext('2d');
+  const R = (a, b, cc, d, fill, stroke) => { const [p0, q0] = toMap(v, a, d), [p1, q1] = toMap(v, cc, b); if (fill) { g.fillStyle = fill; g.fillRect(p0, q0, p1 - p0, q1 - q0); } if (stroke) { g.strokeStyle = stroke; g.strokeRect(p0, q0, p1 - p0, q1 - q0); } };
+  g.fillStyle = '#2f3b2a'; g.fillRect(0, 0, 440, 300);
+  R(19850, -90000, 26150, 90000, '#5a5e62');
+  for (const o of [{ x: 0, y: 0, mirror: false }, ...neighbourOffsets]) {
+    const T = (a, b, cc, d) => o.mirror ? [46000 - cc, o.y + 9000 - d, 46000 - a, o.y + 9000 - b] : [a, b + o.y, cc, d + o.y];
+    R(...T(8000, 9000, 14000, 14000), '#8d9094'); R(...T(-3500, 300, 0, 4250), '#9b8a73'); R(...T(0, 0, 14000, 9000), o.x === 0 && o.y === 0 && !o.mirror ? '#e9e4da' : '#b9bcb8');
+  }
+  R(-12500, -5200, -6800, -800, '#6c4c3a');
+  if (v === 'house') {
+    g.fillStyle = '#e9e4da'; const [p0, q0] = toMap(v, 0, 9000), [p1, q1] = toMap(v, 14000, 0); g.fillRect(p0, q0, p1 - p0, q1 - q0);
+    g.fillStyle = '#f7f4ee'; for (const rm of ROOMS.slice(0, 8)) for (const [a, b, cc, d] of rm.r) { const [x0, y0] = toMap(v, a, d), [x1, y1] = toMap(v, cc, b); g.fillRect(x0, y0, x1 - x0, y1 - y0); }
+    g.fillStyle = '#d7d2c8'; for (const [a, b, cc, d] of [[9055, 5532, 11538, 8500], [11689, 4320, 13500, 8500]]) { const [x0, y0] = toMap(v, a, d), [x1, y1] = toMap(v, cc, b); g.fillRect(x0, y0, x1 - x0, y1 - y0); }
+    g.fillStyle = '#3a3d41'; for (const [x0, y0, x1, y1] of PW) { const [p, q] = toMap(v, x0, y1), [pp, qq] = toMap(v, x1, y0); g.fillRect(p, q, Math.max(1.5, pp - p), Math.max(1.5, qq - q)); }
+    g.lineWidth = 5; g.strokeStyle = '#2a2d30'; { const [p, q] = toMap(v, 250, 8750), [pp, qq] = toMap(v, 13750, 250); g.strokeRect(p, q, pp - p, qq - q); }
+    g.fillStyle = '#2b2b2b'; g.font = '600 13px system-ui'; g.textAlign = 'center';
+    for (const [t, X, Y] of [['Obývák', 3000, 2700], ['Kuchyně', 1900, 7000], ['Ložnice', 6300, 7000], ['Koupelna', 10300, 7000], ['WC/TM', 12600, 7400], ['Zádveří', 12600, 5200], ['Pokoj', 8000, 2300], ['Pokoj', 11900, 2300], ['Terasa', -1750, 2300], ['Stání', 11000, 11600]]) { const [p, q] = toMap(v, X, Y); g.fillText(t, p, q); }
+  }
+  mapBg[v] = c;
+}
+mapC.addEventListener('click', e => {
+  e.stopPropagation(); const r = mapC.getBoundingClientRect(); const v = mapView();
+  const [X, Y] = fromMap(v, (e.clientX - r.left) / r.width * 440, (e.clientY - r.top) / r.height * 300);
+  const nx = M(X), nz = -M(Y); if (collide(nx, nz)) return; stopTour(); pos.set(nx, 0, nz); aerial = false; eyeY = floorAt(nx, nz) + EYE;
+});
+function drawMap() {
+  const v = mapView(); mctx.drawImage(mapBg[v], 0, 0);
+  const [p, q] = toMap(v, pos.x * 1000, -pos.z * 1000);
+  const a = Math.atan2(-Math.cos(yaw), -Math.sin(yaw)); // heading on the map
+  mctx.fillStyle = 'rgba(217,179,124,.35)'; mctx.beginPath(); mctx.moveTo(p, q); mctx.arc(p, q, 34, a - 0.55, a + 0.55); mctx.closePath(); mctx.fill();
+  mctx.fillStyle = '#d9b37c'; mctx.strokeStyle = '#1b1408'; mctx.lineWidth = 2; mctx.beginPath(); mctx.arc(p, q, 6, 0, 6.3); mctx.fill(); mctx.stroke();
+  // north arrow
+  mctx.save(); mctx.translate(418, 22); mctx.rotate(NORTH_OFFSET); mctx.fillStyle = '#fff'; mctx.beginPath(); mctx.moveTo(0, -13); mctx.lineTo(6, 8); mctx.lineTo(0, 4); mctx.lineTo(-6, 8); mctx.closePath(); mctx.fill(); mctx.font = '700 11px system-ui'; mctx.textAlign = 'center'; mctx.fillText('S', 0, 21); mctx.restore();
+  document.getElementById('mapT').textContent = v === 'house' ? 'Půdorys · klikněte pro přesun' : 'Situace · klikněte pro přesun';
+}
+document.getElementById('mapN').textContent = '';
+
+// ---------- room info ----------
+let curRoom = null; const infoEl = document.getElementById('info');
+function updateInfo() {
+  const rm = aerial ? null : roomAt(pos.x * 1000, -pos.z * 1000);
+  if (rm === curRoom) return; curRoom = rm;
+  if (!rm) { infoEl.style.opacity = 0; return; }
+  infoEl.innerHTML = `<h3>${rm.n}</h3>${rm.a ? `<div class="a">${rm.a}</div>` : ''}<p>${rm.d}</p>${rm.r[0][0] >= 0 && rm.r[0][1] >= 0 && rm.r[0][2] <= 14000 ? `<p class="s">${STANDARD}</p>` : ''}`;
+  infoEl.style.opacity = 1;
+}
+
+// ---------- evening / night lighting ----------
+const nightLights = [];
+const lampMat = new THREE.MeshStandardMaterial({ color: 0x222222, emissive: 0xffd9a0, emissiveIntensity: 0 });
+function wallLamp(X, Y, Z, face) { // small anthracite cube wall lamp with downlight
+  const g = new THREE.Group(); const b = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.2, 0.12), V.anth); g.add(b);
+  const l = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.02, 0.1), lampMat); l.position.y = -0.105; g.add(l);
+  g.position.set(M(X), M(Z), -M(Y)); world.add(g);
+  const p = new THREE.SpotLight(0xffcf8a, 0, 9, 1.0, 0.7, 1.6); p.position.copy(g.position); p.position.y -= 0.12; p.target.position.set(g.position.x + face[0] * 0.8, 0, g.position.z - face[1] * 0.8); world.add(p, p.target); p.visible = false; nightLights.push([p, 7]);
+}
+wallLamp(14060, 5850, 2300, [1, 0]); wallLamp(14060, 4350, 2300, [1, 0]); wallLamp(-60, 650, 2300, [-1, 0]); wallLamp(-60, 3800, 2300, [-1, 0]);
+// garden bollards along the terrace & street lamps (emissive only, cheap)
+const bollGeo = new THREE.CylinderGeometry(0.06, 0.06, 0.6, 12), bollTop = new THREE.CylinderGeometry(0.065, 0.065, 0.06, 12);
+for (const [X, Y] of [[-3700, 200], [-3700, 4400], [-6600, -800], [-6600, -5200], [17000, 4200], [17000, 6000], [19300, 9200], [19300, 13800]]) { const b = new THREE.Mesh(bollGeo, V.anth); b.position.set(M(X), 0.3, -M(Y)); world.add(b); const t = new THREE.Mesh(bollTop, lampMat); t.position.set(M(X), 0.5, -M(Y)); world.add(t); }
+const poleGeo = new THREE.CylinderGeometry(0.05, 0.07, 5.5, 10), headGeo = new THREE.BoxGeometry(0.7, 0.08, 0.25);
+for (let Y = -50000; Y <= 70000; Y += 24000) for (const side of [0, 1]) {
+  const X = side ? 26600 : 19400, y = Y + side * 12000; const p = new THREE.Mesh(poleGeo, V.anth); p.position.set(M(X), 2.75, -M(y)); world.add(p);
+  const h = new THREE.Mesh(headGeo, V.anth); h.position.set(M(X) + (side ? -0.3 : 0.3), 5.5, -M(y)); world.add(h);
+  const e = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.02, 0.2), lampMat); e.position.set(M(X) + (side ? -0.3 : 0.3), 5.455, -M(y)); world.add(e);
+  if (Math.abs(y) < 30000) { const s = new THREE.SpotLight(0xffd6a0, 0, 22, 1.1, 0.8, 1.4); s.position.set(M(X) + (side ? -0.4 : 0.4), 5.4, -M(y)); s.target.position.set(s.position.x + (side ? -2 : 2), 0, s.position.z); world.add(s, s.target); s.visible = false; nightLights.push([s, 40]); }
+}
+const interiorLights = []; intr.traverse(o => { if (o.isPointLight) interiorLights.push([o, o.intensity]); });
+let nightOn = null;
+function setNight(n) { // n 0..1
+  lampMat.emissiveIntensity = n * 4; V.lamp.emissiveIntensity = 2.2 + n * 2.5;
+  const on = n > 0.02; if (on !== nightOn) { nightOn = on; nightLights.forEach(([l]) => l.visible = on); }
+  nightLights.forEach(([l, i]) => l.intensity = i * n);
+  interiorLights.forEach(([l, i]) => l.intensity = i * (1 + n * 1.6));
+}
+window.__night = setNight;
+
+// ---------- guided tour ----------
+const TOUR = [ // [X, Y, lookX, lookY, seconds]
+  [24500, -3000, 13000, 7000, 0], [21000, 5100, 13500, 5100, 5], [16000, 5100, 12000, 5100, 4], [12600, 5000, 9000, 4900, 3.5], [9000, 4900, 6000, 4900, 3],
+  [6500, 4850, 3000, 3000, 3], [3900, 4300, 800, 2200, 3.5], [2500, 4500, 1800, 8300, 4], [3000, 3000, 5500, 1500, 4], [1200, 2300, -2000, 2300, 3.5],
+  [-1800, 1600, -1500, 4000, 3], [-5000, 1800, -10000, -3000, 4], [-9000, 4500, 0, 3000, 5], [-14000, 7000, 7000, 3000, 5],
+];
+let tour = null; const tourBar = document.getElementById('tourBar');
+function stopTour() { if (!tour) return; tour = null; tourBar.style.display = 'none'; document.getElementById('tourBtn').textContent = '▶ Automatická prohlídka'; }
+document.getElementById('tourBtn').onclick = (e) => { e.stopPropagation(); if (tour) { stopTour(); return; } tour = { i: 0, t: 0 }; aerial = false; tourBar.style.display = 'block'; e.target.textContent = '■ Zastavit prohlídku'; const [X, Y] = TOUR[0]; pos.set(M(X), 0, -M(Y)); };
+const _lk = new THREE.Vector2();
+function stepTour(dt) {
+  if (!tour) return;
+  if (keys.KeyW || keys.KeyA || keys.KeyS || keys.KeyD || keys.ArrowUp || keys.ArrowDown || keys.ArrowLeft || keys.ArrowRight || dragging || jv.x || jv.y) { stopTour(); return; }
+  const a = TOUR[tour.i], b = TOUR[tour.i + 1]; if (!b) { stopTour(); return; }
+  tour.t += dt / b[4]; let t = Math.min(1, tour.t); const e = t * t * (3 - 2 * t);
+  pos.set(M(a[0] + (b[0] - a[0]) * e), 0, -M(a[1] + (b[1] - a[1]) * e));
+  _lk.set(a[2] + (b[2] - a[2]) * e, a[3] + (b[3] - a[3]) * e);
+  const lx = M(_lk.x) - pos.x, lz = -M(_lk.y) - pos.z; const ty = Math.atan2(-lx, -lz);
+  let d = ty - yaw; d = Math.atan2(Math.sin(d), Math.cos(d)); yaw += d * Math.min(1, dt * 3); pitch += (-0.05 - pitch) * Math.min(1, dt * 3);
+  if (t >= 1) { tour.i++; tour.t = 0; }
+}
+function features(dt) { stepTour(dt); updateInfo(); drawMap(); }
+
 // ================= LOOP =================
 const clock = new THREE.Clock();
 const camDir = new THREE.Euler(0, 0, 0, 'YXZ');
@@ -1295,6 +1464,7 @@ function tick(dt) {
   windTime.value += dt;
   move(dt);
   updateDoors(dt, pos.x, pos.z);
+  features(dt);
   if (!aerial) { const target = floorAt(pos.x, pos.z) + EYE; eyeY += (target - eyeY) * Math.min(1, dt * 10); }
   camera.position.set(pos.x, eyeY, pos.z);
   camDir.set(pitch, yaw, 0); camera.quaternion.setFromEuler(camDir);
@@ -1302,7 +1472,7 @@ function tick(dt) {
   draw();
 }
 renderer.setAnimationLoop(() => tick(Math.min(clock.getDelta(), 0.05)));
-window.__tour = { view: (px, py, lx, ly, ez) => { pos.set(M(px), 0, -M(py)); const dx = M(lx) - pos.x, dz = -M(ly) - pos.z; yaw = Math.atan2(-dx, -dz); pitch = ez < 0 ? ez : -0.04; eyeY = ez > 0 ? ez : floorAt(pos.x, pos.z) + EYE; renderer.setAnimationLoop(null); camera.position.set(pos.x, eyeY, pos.z); camera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ')); draw(); }, goto, scene, renderer, camera, setSun, still: () => { renderer.setAnimationLoop(null); tick(0); }, collide: (x, z) => collide(x, z), openAll: () => doors.forEach(d => { d.t = 1; d.apply(1); }), play: () => renderer.setAnimationLoop(() => tick(Math.min(clock.getDelta(), 0.05))) };
+window.__tour = { view: (px, py, lx, ly, ez) => { pos.set(M(px), 0, -M(py)); const dx = M(lx) - pos.x, dz = -M(ly) - pos.z; yaw = Math.atan2(-dx, -dz); pitch = ez < 0 ? ez : -0.04; eyeY = ez > 0 ? ez : floorAt(pos.x, pos.z) + EYE; renderer.setAnimationLoop(null); camera.position.set(pos.x, eyeY, pos.z); camera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ')); draw(); }, goto, scene, renderer, camera, setSun, setNight: (n) => setNight(n), sunEnv: (h) => { setSun(h); updateEnv(); }, tourStart: () => document.getElementById('tourBtn').click(), still: () => { renderer.setAnimationLoop(null); tick(0); }, collide: (x, z) => collide(x, z), openAll: () => doors.forEach(d => { d.t = 1; d.apply(1); }), play: () => renderer.setAnimationLoop(() => tick(Math.min(clock.getDelta(), 0.05))) };
 </script>
 </body>
 </html>
