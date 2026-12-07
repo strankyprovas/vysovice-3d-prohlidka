@@ -467,7 +467,7 @@ ground.material.needsUpdate = true;
   hg.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3)); hg.computeVertexNormals();
   scene.add(new THREE.Mesh(hg, new THREE.MeshLambertMaterial({ vertexColors: true })));
 }
-function followSky() { sky.position.set(camera.position.x, 0, camera.position.z); clouds.position.set(camera.position.x, -40, camera.position.z); }
+let followSky = function () { sky.position.set(camera.position.x, 0, camera.position.z); clouds.position.set(camera.position.x, -40, camera.position.z); }
 
 window.__onSun = (low, elev, night = 0) => { cloudMat.color.setRGB(1, 1 - low * 0.12, 1 - low * 0.25).multiplyScalar((0.75 + 0.3 * Math.min(1, elev * 2)) * (1 - night * 0.9)); };
 window.__onSun(0.2, 0.6);
@@ -694,7 +694,7 @@ function hingeDoor(hx, hy, len, closedAng, sign, z0, z1, kind) {
     const hb = new THREE.Mesh(new THREE.BoxGeometry(0.03, 1.1, 0.03), V.steel); for (const zz of [0.07, -0.07]) { const h = hb.clone(); h.position.set(L - 0.12, 1.0, zz); piv.add(h); } }
   else { for (const zz of [0.035, -0.035]) { const h = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.018, 0.018), V.steel); h.position.set(L - 0.11, 0.9, zz); piv.add(h); const r = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.01, 16), V.steel); r.rotation.x = Math.PI / 2; r.position.set(L - 0.06, 0.9, zz * 0.85); piv.add(r); } }
   const cx = M(hx) + Math.cos(closedAng) * L / 2, cz = -M(hy) - Math.sin(closedAng) * L / 2;
-  doors.push({ cx, cz, t: 0, apply: t => { piv.rotation.y = closedAng + sign * t * 1.5; } });
+  doors.push({ cx, cz, t: 0, obj: kind === 'int' ? piv : null, apply: t => { piv.rotation.y = closedAng + sign * t * 1.5; } });
 }
 function slidingSash(y0, y1, z0, z1, i) { // west terrace door: sashes 2 and 3 slide south over the fixed one
   const g = new THREE.Group(); world.add(g); const W = y1 - y0, X0 = 215 + (i - 1) * 55, X1 = X0 + 50;
@@ -1445,7 +1445,7 @@ function setNight(n) { // n 0..1
   lampMat.emissiveIntensity = n * 4; V.lamp.emissiveIntensity = 2.2 + n * 2.5;
   const on = n > 0.02; if (on !== nightOn) { nightOn = on; nightLights.forEach(([l]) => l.visible = on); }
   nightLights.forEach(([l, i]) => l.intensity = i * n);
-  interiorLights.forEach(([l, i]) => l.intensity = i * (1 + n * 1.6));
+  interiorLights.forEach(([l, i]) => l.intensity = i * (1 + n * 1.6) * (window.__stdLight ?? 1)); window.__lastNight = n;
 }
 window.__night = setNight;
 
@@ -1500,6 +1500,145 @@ gltfLoader.load('grass_medium_01.gltf.json', g => {
     im.castShadow = false; im.receiveShadow = true; world.add(im);
   });
 });
+// ================= EXTRA: mirrors, facade details, construction standards, sound, birds =================
+// ---- real reflections in mirrors ----
+const mirrors = [];
+function mirrorPlane(geo, pos, rotY) {
+  const rt = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType }); const cc = new THREE.CubeCamera(0.05, 60, rt);
+  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0xf0f2f3, metalness: 1, roughness: 0.02, envMap: rt.texture, envMapIntensity: 1 }));
+  m.position.copy(pos); m.rotation.y = rotY; m.userData.mirror = true; intr.add(m);
+  const n = new THREE.Vector3(0, 0, 1).applyAxisAngle(new THREE.Vector3(0, 1, 0), rotY); cc.position.copy(pos).addScaledVector(n, 0.35); scene.add(cc);
+  mirrors.push({ m, cc, rt }); return m;
+}
+function updateMirrors() { for (const { m, cc, rt } of mirrors) { const v = m.visible; m.visible = false; cc.update(renderer, scene); m.visible = v; rt.texture.needsPMREMUpdate = true; } }
+setTimeout(updateMirrors, 2500); setTimeout(updateMirrors, 9000); setTimeout(updateMirrors, 20000);
+intr.traverse(o => { if (o.isMesh && o.material === V.mirror) o.visible = false; });
+mirrorPlane(new THREE.PlaneGeometry(0.84, 0.8), new THREE.Vector3(M(11517), M(FFL + 1500), -M(7275)), -Math.PI / 2);   // bathroom
+mirrorPlane(new THREE.PlaneGeometry(0.36, 1.8), new THREE.Vector3(M(13483), M(FFL + 1100), -M(5940)), -Math.PI / 2);  // entrance
+mirrorPlane(new THREE.CircleGeometry(0.39, 48), new THREE.Vector3(M(518), M(FFL) + 1.55, -M(4650)), Math.PI / 2);     // dining (round)
+mirrorPlane(new THREE.PlaneGeometry(0.46, 0.7), new THREE.Vector3(M(5280), M(FFL + 1450), -M(8468)), 0);              // dressing table
+
+// ---- facade details: screen roller boxes, PV panels, heat pump unit ----
+const facade = new THREE.Group(); shell.add(facade);
+for (const w of extWalls) for (const [a, b, z0, z1, type] of w.ops) {
+  if (type === 'entry') continue;
+  const L = M(b - a + 60), g = new THREE.CylinderGeometry(0.075, 0.075, L, 20); g.rotateZ(Math.PI / 2);
+  const m = new THREE.Mesh(g, V.anth); m.castShadow = true;
+  const mid = w.u0 + (a + b) / 2, out = w.ext < 0 ? w.c0 : w.c0 + SHELL_T;
+  if (w.axis === 'x') m.position.set(M(mid), M(z1 + 85), -M(out));
+  else { m.rotation.y = Math.PI / 2; m.position.set(M(out), M(z1 + 85), -M(mid)); }
+  facade.add(m);
+  // rolled-up screen guide rails
+  for (const u of [a - 15, b + 15]) w.axis === 'x' ? box(w.u0 + u - 15, w.ext < 0 ? w.c0 - 35 : w.c0 + SHELL_T, z0, w.u0 + u + 15, w.ext < 0 ? w.c0 : w.c0 + SHELL_T + 35, z1 + 10, V.anth, { parent: facade }) : box(w.ext < 0 ? w.c0 - 35 : w.c0 + SHELL_T, w.u0 + u - 15, z0, w.ext < 0 ? w.c0 : w.c0 + SHELL_T + 35, w.u0 + u + 15, z1 + 10, V.anth, { parent: facade });
+}
+{ // photovoltaic panels for hot-water heating (standard: FV ohřev vody)
+  const pvTex = canvasTex(256, 512, (g, w, h) => { g.fillStyle = '#141b27'; g.fillRect(0, 0, w, h); g.strokeStyle = 'rgba(160,180,210,.35)'; g.lineWidth = 2; for (let x = 0; x <= 6; x++) { g.beginPath(); g.moveTo(x * w / 6, 0); g.lineTo(x * w / 6, h); g.stroke(); } for (let y = 0; y <= 10; y++) { g.beginPath(); g.moveTo(0, y * h / 10); g.lineTo(w, y * h / 10); g.stroke(); } g.strokeStyle = '#b8bcc0'; g.lineWidth = 8; g.strokeRect(0, 0, w, h); }, true);
+  const pvMat = new THREE.MeshPhysicalMaterial({ map: pvTex, roughness: 0.15, metalness: 0.3, clearcoat: 1, clearcoatRoughness: 0.05 });
+  for (let i = 0; i < 6; i++) {
+    const p = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.035, 1.75), pvMat); p.castShadow = true;
+    p.position.set(M(3200 + i * 1150), M(TOP) + 0.32, -M(2600)); p.rotation.x = 0.26; facade.add(p);
+    const st = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.45, 0.04), V.steel); st.position.set(p.position.x, M(TOP) + 0.12, p.position.z + 0.75); facade.add(st);
+  }
+  for (const z of [-M(2600) - 0.7, -M(2600) + 0.75]) { const rail = new THREE.Mesh(new THREE.BoxGeometry(7, 0.04, 0.05), V.steel); rail.position.set(M(6075), M(TOP) + 0.05, z); facade.add(rail); }
+}
+{ // air-to-water heat pump outdoor unit under the carport, next to the technical room
+  const tc = new THREE.Group(); const body = new THREE.Mesh(new RoundedBoxGeometry(1.1, 0.85, 0.45, 3, 0.03), new THREE.MeshStandardMaterial({ color: 0xe9e9e6, roughness: 0.5 })); body.position.y = 0.5; tc.add(body);
+  const grill = new THREE.Mesh(new THREE.CircleGeometry(0.3, 32), new THREE.MeshStandardMaterial({ color: 0x2a2c2e, roughness: 0.8 })); grill.position.set(-0.17, 0.5, 0.227); tc.add(grill);
+  for (let r = 0.08; r < 0.3; r += 0.055) { const ring = new THREE.Mesh(new THREE.TorusGeometry(r, 0.006, 4, 32), V.anth); ring.position.copy(grill.position).add(new THREE.Vector3(0, 0, 0.004)); tc.add(ring); }
+  for (const x of [-0.45, 0.45]) { const f = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.1, 0.5), V.anth); f.position.set(x, 0.05, 0); tc.add(f); }
+  tc.traverse(o => { if (o.isMesh) o.castShadow = o.receiveShadow = true; }); tc.rotation.y = Math.PI; tc.position.set(M(12700), 0, -M(9300)); facade.add(tc); addCollider(12100, 9050, 13300, 9550);
+}
+
+// ---- construction standards (catalogue: Hrubá stavba / White box / Na klíč) ----
+const sedumMesh = []; shell.traverse(o => { if (o.isMesh && o.material === V.sedum) sedumMesh.push(o); });
+const roofBitumen = new THREE.MeshStandardMaterial({ color: 0x2b2d30, roughness: 0.9 });
+const carportParts = []; { const b = new THREE.Box3(), c = new THREE.Vector3(); shell.updateMatrixWorld(true); shell.children.forEach(o => { if (o === facade) return; b.setFromObject(o); b.getCenter(c); if (c.x > 7.9 && c.x < 14.2 && c.z < -8.95 && c.z > -14.2 && c.y > 0.02 && o.material !== V.renderGrey) carportParts.push(o); }); }
+const screedMat = new THREE.MeshStandardMaterial({ color: 0x8f8c86, roughness: 1, envMapIntensity: 0.4 }), grayPlaster = new THREE.MeshStandardMaterial({ color: 0x9c988f, roughness: 1, envMapIntensity: 0.4 });
+const STRUCT = new Set([V.wallIn, V.wallWhite, V.ceiling]); const FLOOR = new Set([V.oak, V.tileGrey]);
+const intrItems = intr.children.slice();
+const STANDARDS = [
+  { k: 'shell', n: 'Hrubá stavba', p: 'základ', d: 'Shell & core: základy, obvodové stěny, strop, rozvody rekuperace, střecha bez ozelenění, fasáda, okna, přípojky.' },
+  { k: 'white', n: 'White box', p: '+ 1 000 000 Kč', d: 'Navíc podlahové topení, anhydritová podlaha, sádrové omítky, rozvody elektro bez koncových prvků.' },
+  { k: 'key', n: 'Na klíč', p: '+ 1 500 000 Kč', d: 'Kompletní dům: koupelna, podlahy, dveře, TČ vzduch/voda, rekuperace, FV ohřev vody, stínění, přístřešek na auto, zelená střecha, kolaudace. (Nábytek je jen ilustrační.)' },
+];
+function setStandard(k) {
+  const key = k === 'key', white = k === 'white'; window.__stdLight = key ? 1 : 0.25; setNight(window.__lastNight || 0);
+  for (const o of intrItems) {
+    if (o.isLight || o.userData.mirror) { if (o.userData.mirror) o.visible = key; continue; }
+    const m = o.material; if (m === V.mirror) { o.visible = false; continue; }
+    if (STRUCT.has(m) || STRUCT.has(o.userData.m0)) { o.visible = true; if (!o.userData.m0) o.userData.m0 = m; o.material = key ? o.userData.m0 : (white ? (o.userData.m0 === V.ceiling ? V.ceiling : V.wallWhite) : grayPlaster); continue; }
+    if (FLOOR.has(m) || FLOOR.has(o.userData.m0)) { if (!o.userData.m0) o.userData.m0 = m; o.material = key ? o.userData.m0 : screedMat; o.visible = key || o.userData.m0 === V.oak; continue; }
+    o.visible = key;
+  }
+  doors.forEach(d => d.obj && (d.obj.visible = key));
+  sedumMesh.forEach(o => o.material = key ? V.sedum : roofBitumen);
+  carportParts.forEach(o => o.visible = key);
+  facade.children.forEach(o => o.visible = key);
+  document.querySelectorAll('#std button').forEach(b => b.classList.toggle('on', b.dataset.k === k)); if (typeof updateMirrors === 'function' && mirrors.length) setTimeout(updateMirrors, 50);
+  const s = STANDARDS.find(x => x.k === k); document.getElementById('stdD').innerHTML = `<b>${s.n}</b> · ${s.p}<br>${s.d}`;
+}
+tools.insertAdjacentHTML('beforeend', `<div id="std" style="display:flex;flex-direction:column;gap:5px;font-size:11.5px;color:var(--muted)">Varianta stavby<div style="display:flex;gap:4px">${STANDARDS.map(s => `<button data-k="${s.k}" style="flex:1;padding:6px 4px;font-size:11px">${s.n}</button>`).join('')}</div><div id="stdD" style="font-size:11px;line-height:1.45"></div></div>
+  <button id="sndBtn">🔈 Zvuky zahrady: vyp.</button>
+  <a id="lead" href="https://www.domyvysovice.cz" target="_blank" rel="noopener" style="display:block;text-align:center;text-decoration:none;background:var(--accent);color:#1b1408;font-weight:650;font-size:13px;padding:9px;border-radius:9px">Mám zájem o dům →</a>`);
+const stdCss = document.createElement('style'); stdCss.textContent = '#std button.on{background:var(--accent)!important;color:#1b1408!important;font-weight:600} #tools{max-height:calc(100vh - 200px);overflow:auto}'; document.head.appendChild(stdCss);
+document.querySelectorAll('#std button').forEach(b => b.onclick = (e) => { e.stopPropagation(); setStandard(b.dataset.k); });
+setStandard('key');
+
+// ---- garden soundscape (generated, no audio files) ----
+let actx = null, master = null, birdTimer = 0;
+function startSound() {
+  actx = new (window.AudioContext || window.webkitAudioContext)(); master = actx.createGain(); master.gain.value = 0.0; master.connect(actx.destination);
+  const len = actx.sampleRate * 4, buf = actx.createBuffer(1, len, actx.sampleRate), d = buf.getChannelData(0); let last = 0; for (let i = 0; i < len; i++) { const w = Math.random() * 2 - 1; last = (last + 0.02 * w) / 1.02; d[i] = last * 3.2; }
+  const src = actx.createBufferSource(); src.buffer = buf; src.loop = true; const lp = actx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 600; const wg = actx.createGain(); wg.gain.value = 0.35; src.connect(lp).connect(wg).connect(master); src.start();
+  master.gain.linearRampToValueAtTime(0.6, actx.currentTime + 1.5);
+}
+function chirp(t0, pan) {
+  const o = actx.createOscillator(), g = actx.createGain(), p = actx.createStereoPanner(); p.pan.value = pan; o.type = 'sine';
+  const f = 2600 + Math.random() * 2200, n = 2 + (Math.random() * 5 | 0);
+  for (let i = 0; i < n; i++) { const t = t0 + i * (0.07 + Math.random() * 0.06); o.frequency.setValueAtTime(f * (0.8 + Math.random() * 0.4), t); o.frequency.exponentialRampToValueAtTime(f * (1.2 + Math.random() * 0.5), t + 0.05); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.05 + Math.random() * 0.05, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.06); }
+  o.connect(g).connect(p).connect(master); o.start(t0); o.stop(t0 + n * 0.14 + 0.1);
+}
+document.getElementById('sndBtn').onclick = (e) => { e.stopPropagation(); if (!actx) startSound(); else if (actx.state === 'running') actx.suspend(); else actx.resume(); setTimeout(() => e.target.textContent = actx.state === 'running' ? '🔊 Zvuky zahrady: zap.' : '🔈 Zvuky zahrady: vyp.', 50); };
+function updateSound(dt) {
+  if (!actx || actx.state !== 'running') return;
+  const X = pos.x * 1000, Y = -pos.z * 1000, inside = X > 0 && X < 14000 && Y > 0 && Y < 9000; const night = parseFloat(document.getElementById('sun').value) > 20.5;
+  master.gain.value += ((inside ? 0.18 : 0.6) * (night ? 0.4 : 1) - master.gain.value) * Math.min(1, dt * 2);
+  birdTimer -= dt; if (birdTimer < 0 && !night) { chirp(actx.currentTime + 0.02, Math.random() * 1.6 - 0.8); birdTimer = 0.8 + Math.random() * 3.5; }
+}
+
+// ---- a few birds circling over the gardens ----
+const birds = []; { const bg = new THREE.BufferGeometry(); bg.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0.12, -0.35, 0.05, -0.05, 0, 0, -0.08, 0, 0, 0.12, 0.35, 0.05, -0.05, 0, 0, -0.08], 3)); bg.computeVertexNormals();
+  const bm = new THREE.MeshBasicMaterial({ color: 0x24262a, side: THREE.DoubleSide });
+  for (let i = 0; i < 7; i++) { const b = new THREE.Mesh(bg, bm); b.userData = { r: 18 + Math.random() * 30, h: 14 + Math.random() * 12, s: 0.12 + Math.random() * 0.1, ph: Math.random() * 6.28, cx: -10 + Math.random() * 30, cz: -10 + Math.random() * 20 }; scene.add(b); birds.push(b); } }
+function updateBirds(t) { for (const b of birds) { const u = b.userData, a = u.ph + t * u.s; b.position.set(u.cx + Math.cos(a) * u.r, u.h + Math.sin(t * 0.5 + u.ph) * 1.5, u.cz + Math.sin(a) * u.r); b.rotation.y = -a; b.scale.y = 1 + Math.sin(t * 9 + u.ph) * 0.9; b.visible = parseFloat(document.getElementById('sun').value) < 20; } }
+function extra(dt) { updateSound(dt); updateBirds(windTime.value); }
+
+
+// ---------- more Poly Haven models: pendant lamps, lounge chair, monstera ----------
+function fitLoad(url, cb) { gltfLoader.load(url, g => { g.scene.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } }); cb(g.scene); }); }
+fitLoad('modern_ceiling_lamp_01.gltf.json', s => {
+  const b = new THREE.Box3().setFromObject(s); const h = b.max.y - b.min.y; const sc = Math.min(1, 0.9 / h);
+  for (const [X, Y] of [[6900, 7000], [7900, 2300], [11800, 2300]]) { const p = s.clone(); p.scale.setScalar(sc); p.position.set(M(X), M(CEIL) - b.max.y * sc, -M(Y)); intr.add(p); }
+});
+fitLoad('mid_century_lounge_chair.gltf.json', s => { s.position.set(M(4750), M(FFL), -M(6250)); s.rotation.y = -2.2; intr.add(s); addCollider(4350, 5850, 5150, 6650); });
+fitLoad('potted_plant_02.gltf.json', s => {
+  const b = new THREE.Box3().setFromObject(s); const sc = 1.1 / Math.max(0.01, b.max.y - b.min.y);
+  for (const [X, Y, r] of [[760, 720, 0.5], [4450, 8200, 2.0], [13200, 4450, 1.0]]) { const p = s.clone(); p.scale.setScalar(sc); p.rotation.y = r; p.position.set(M(X), M(FFL), -M(Y)); intr.add(p); addCollider(X - 250, Y - 250, X + 250, Y + 250); }
+});
+// ---------- photographic sky (Poly Haven HDRI, tone-mapped) for daytime ----------
+const photoSkyTex = tex('sky_photo.jpg', 1, 1);
+const photoSky = new THREE.Mesh(new THREE.SphereGeometry(900, 64, 16, 0, Math.PI * 2, 0, Math.PI / 2), new THREE.MeshBasicMaterial({ map: photoSkyTex, side: THREE.BackSide, transparent: true, depthWrite: false, fog: false, toneMapped: false }));
+photoSky.renderOrder = -2; scene.add(photoSky);
+const PHOTO_SUN_U = 1218 / 2048;
+function alignPhotoSky(hour) {
+  const day = THREE.MathUtils.smoothstep(hour, 7, 9) * (1 - THREE.MathUtils.smoothstep(hour, 17, 19));
+  photoSky.material.opacity = day; photoSky.visible = day > 0.01; cloudMat.opacity = 1 - day * 0.9;
+  const sx = -Math.cos(2 * Math.PI * PHOTO_SUN_U), sz = Math.sin(2 * Math.PI * PHOTO_SUN_U); const t = su.sunPosition.value;
+  photoSky.rotation.y = Math.atan2(t.x, t.z) - Math.atan2(sx, sz);
+}
+const _origFollow = followSky; followSky = function () { _origFollow(); photoSky.position.set(camera.position.x, -20, camera.position.z); };
+alignPhotoSky(15);
+document.getElementById('sun').addEventListener('input', e => alignPhotoSky(parseFloat(e.target.value)));
 function features(dt) { stepTour(dt); updateInfo(); drawMap(); }
 
 // ================= LOOP =================
@@ -1509,7 +1648,7 @@ function tick(dt) {
   windTime.value += dt;
   move(dt);
   updateDoors(dt, pos.x, pos.z);
-  features(dt);
+  features(dt); extra(dt);
   if (!aerial) { const target = floorAt(pos.x, pos.z) + EYE; eyeY += (target - eyeY) * Math.min(1, dt * 10); }
   camera.position.set(pos.x, eyeY, pos.z);
   camDir.set(pitch, yaw, 0); camera.quaternion.setFromEuler(camDir);
@@ -1517,7 +1656,7 @@ function tick(dt) {
   draw();
 }
 renderer.setAnimationLoop(() => tick(Math.min(clock.getDelta(), 0.05)));
-window.__tour = { view: (px, py, lx, ly, ez) => { pos.set(M(px), 0, -M(py)); const dx = M(lx) - pos.x, dz = -M(ly) - pos.z; yaw = Math.atan2(-dx, -dz); pitch = ez < 0 ? ez : -0.04; eyeY = ez > 0 ? ez : floorAt(pos.x, pos.z) + EYE; renderer.setAnimationLoop(null); camera.position.set(pos.x, eyeY, pos.z); camera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ')); draw(); }, goto, scene, renderer, camera, setSun, setNight: (n) => setNight(n), sunEnv: (h) => { setSun(h); updateEnv(); }, tourStart: () => document.getElementById('tourBtn').click(), still: () => { renderer.setAnimationLoop(null); tick(0); }, collide: (x, z) => collide(x, z), openAll: () => doors.forEach(d => { d.t = 1; d.apply(1); }), play: () => renderer.setAnimationLoop(() => tick(Math.min(clock.getDelta(), 0.05))) };
+window.__tour = { view: (px, py, lx, ly, ez) => { pos.set(M(px), 0, -M(py)); const dx = M(lx) - pos.x, dz = -M(ly) - pos.z; yaw = Math.atan2(-dx, -dz); pitch = ez < 0 ? ez : -0.04; eyeY = ez > 0 ? ez : floorAt(pos.x, pos.z) + EYE; renderer.setAnimationLoop(null); camera.position.set(pos.x, eyeY, pos.z); camera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ')); draw(); }, goto, scene, renderer, camera, setSun, setNight: (n) => setNight(n), sunEnv: (h) => { setSun(h); updateEnv(); alignPhotoSky(h); }, mirrors: () => updateMirrors(), std: (k) => setStandard(k), tourStart: () => document.getElementById('tourBtn').click(), still: () => { renderer.setAnimationLoop(null); tick(0); }, collide: (x, z) => collide(x, z), openAll: () => doors.forEach(d => { d.t = 1; d.apply(1); }), play: () => renderer.setAnimationLoop(() => tick(Math.min(clock.getDelta(), 0.05))) };
 </script>
 </body>
 </html>
