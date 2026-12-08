@@ -1874,7 +1874,7 @@ function tick(dt) {
   draw();
 }
 renderer.setAnimationLoop(() => { const raw = clock.getDelta(); adaptRes(raw); tick(Math.min(raw, 0.05)); });
-window.__r = { renderer, scene, camera };
+window.__r = { renderer, scene, camera, get composer() { return composer; }, get aoPass() { return aoPass; } };
 window.__tour = { view: (px, py, lx, ly, ez) => { pos.set(M(px), 0, -M(py)); const dx = M(lx) - pos.x, dz = -M(ly) - pos.z; yaw = Math.atan2(-dx, -dz); pitch = ez < 0 ? ez : -0.04; eyeY = ez > 0 ? ez : floorAt(pos.x, pos.z) + EYE; renderer.setAnimationLoop(null); camera.position.set(pos.x, eyeY, pos.z); camera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ')); draw(); }, goto, scene, renderer, camera, setSun, setNight: (n) => setNight(n), sunEnv: (h) => { setSun(h); updateEnv(); alignPhotoSky(h); }, mirrors: () => updateMirrors(), std: (k) => setStandard(k), tourStart: () => document.getElementById('tourBtn').click(), still: () => { renderer.setAnimationLoop(null); tick(0); }, collide: (x, z) => collide(x, z), openAll: () => doors.forEach(d => { d.t = 1; d.apply(1); }), play: () => renderer.setAnimationLoop(() => tick(Math.min(clock.getDelta(), 0.05))) };
 </script>
 </body>
