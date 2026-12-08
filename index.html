@@ -29,13 +29,25 @@
   #loader .bar i { display:block; height:100%; width:0; background:var(--accent); transition:width .25s; }
   #loader .t { font-size:14px; color:var(--muted); }
   #loader .h { font-size:20px; font-weight:650; }
+  #loader .cr { position:absolute; bottom:14px; left:14px; right:14px; text-align:center; font-size:10.5px; color:rgba(255,255,255,.35); }
+  /* simplified UI: no title/info texts, right panel = time of day + auto tour, minimap bottom right */
+  #top, #info, #q, #cfgBtn, #cfg, #std, #sndBtn, #lead { display:none !important; }
+  #mini { bottom:16px !important; }
+  /* phones & tablets: only the auto-tour button and the walking joystick */
+  body.touch #tools, body.touch #rooms, body.touch #help, body.touch #mini, body.touch #roomname, body.touch #tourBar, body.touch #cross { display:none !important; }
+  #mTour { display:none; }
+  body.touch #mTour { display:flex; position:fixed; right:calc(16px + env(safe-area-inset-right)); bottom:calc(22px + env(safe-area-inset-bottom)); z-index:7; align-items:center; gap:8px; appearance:none; border:1px solid rgba(255,255,255,.14); background:rgba(18,22,26,.62); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); color:#f2f4f5; font:inherit; font-size:14px; font-weight:600; padding:12px 16px; border-radius:999px; }
+  body.touch #mTour.on { background:#d9b37c; color:#1b1408; }
+  body.touch #joy { background:rgba(18,22,26,.35); border:1.5px solid rgba(255,255,255,.45); }
+  body.touch #joy i { background:rgba(255,255,255,.7); box-shadow:0 2px 10px rgba(0,0,0,.3); }
+  body.touch #joy { left:calc(20px + env(safe-area-inset-left)); bottom:calc(22px + env(safe-area-inset-bottom)); }
   #joy { position:fixed; left:22px; bottom:96px; width:120px; height:120px; border-radius:50%; background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.18); display:none; z-index:6; touch-action:none; }
   #joy i { position:absolute; left:50%; top:50%; width:52px; height:52px; margin:-26px 0 0 -26px; border-radius:50%; background:rgba(255,255,255,.35); }
   #credits { position:fixed; right:14px; bottom:16px; font-size:10.5px; color:rgba(255,255,255,.45); max-width:280px; text-align:right; z-index:4; line-height:1.4; }
   #roomname { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); font-size:28px; font-weight:650; text-shadow:0 2px 20px rgba(0,0,0,.6); opacity:0; transition:opacity .5s; pointer-events:none; z-index:4; }
   #cross { position:fixed; left:50%; top:50%; width:6px; height:6px; margin:-3px; border-radius:50%; background:rgba(255,255,255,.75); display:none; z-index:4; pointer-events:none; }
   @media (max-width: 760px) {
-    #help, #credits { display:none; }
+    #help { display:none; }
     #tools { width:160px; top:auto; bottom:110px; }
     #top p { display:none; }
     #rooms button { padding:7px 9px; font-size:12px; }
@@ -51,6 +63,7 @@
   <div class="h">Domy Výšovice · vzorový dům PP05</div>
   <div class="bar"><i id="lbar"></i></div>
   <div class="t" id="ltxt">Načítám scénu…</div>
+  <div class="cr">Textury a modely: Poly Haven (CC0) · Diffuse Transmission Plant (Darmstadt Graphics Group, E. Chadwick, CC BY 4.0) · Glass Vase Flowers (CC0) · textury three.js</div>
 </div>
 
 <div id="top" class="panel">
@@ -72,7 +85,7 @@
 
 <div id="rooms" class="panel"></div>
 <div id="joy"><i></i></div>
-<div id="credits">Textury a modely: Poly Haven (CC0) · Diffuse Transmission Plant (Darmstadt Graphics Group, E. Chadwick, CC BY 4.0), Glass Vase Flowers (CC0) · textury three.js</div>
+
 
 <script type="importmap">
 { "imports": {
@@ -106,7 +119,7 @@ const M = v => v / 1000;
 const canvas = document.getElementById('c');
 const isTouch = matchMedia('(pointer: coarse)').matches;
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-let pixelRatio = Math.min(devicePixelRatio, isTouch ? 1.25 : 1.6);
+let pixelRatio = Math.min(devicePixelRatio, isTouch ? 1.25 : 1.6); let dynPR = null;
 renderer.setPixelRatio(pixelRatio);
 renderer.setSize(innerWidth, innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -1396,7 +1409,10 @@ addEventListener('mousemove', e => {
 });
 // touch: joystick + look
 const joy = document.getElementById('joy'), knob = joy.querySelector('i'); let jv = { x: 0, y: 0 }, joyId = null, lookId = null, lookX = 0, lookY = 0;
-if (isTouch) joy.style.display = 'block';
+if (isTouch) { joy.style.display = 'block'; document.body.classList.add('touch'); }
+{ const b = document.createElement('button'); b.id = 'mTour'; b.textContent = '▶ Prohlídka'; document.body.appendChild(b);
+  b.addEventListener('click', e => { e.stopPropagation(); document.getElementById('tourBtn').click(); });
+  setInterval(() => { const on = /Zastavit|■|⏸/.test(document.getElementById('tourBtn').textContent); b.classList.toggle('on', on); b.textContent = on ? '■ Zastavit' : '▶ Prohlídka'; }, 300); }
 joy.addEventListener('touchstart', e => { joyId = e.changedTouches[0].identifier; e.preventDefault(); }, { passive: false });
 addEventListener('touchmove', e => {
   for (const t of e.changedTouches) {
@@ -1632,7 +1648,7 @@ document.getElementById('tourBtn').onclick = (e) => { e.stopPropagation(); if (t
 const _lk = new THREE.Vector2();
 function stepTour(dt) {
   if (!tour) return;
-  if (keys.KeyW || keys.KeyA || keys.KeyS || keys.KeyD || keys.ArrowUp || keys.ArrowDown || keys.ArrowLeft || keys.ArrowRight || dragging || jv.x || jv.y) { stopTour(); return; }
+  if (keys.KeyW || keys.KeyA || keys.KeyS || keys.KeyD || keys.ArrowUp || keys.ArrowDown || keys.ArrowLeft || keys.ArrowRight || dragging || jv.x || jv.y || lookId !== null) { stopTour(); return; }
   const a = TOUR[tour.i], b = TOUR[tour.i + 1]; if (!b) { stopTour(); return; }
   tour.t += dt / b[4]; let t = Math.min(1, tour.t); const e = t * t * (3 - 2 * t);
   pos.set(M(a[0] + (b[0] - a[0]) * e), 0, -M(a[1] + (b[1] - a[1]) * e));
@@ -1896,7 +1912,7 @@ function features(dt) { stepTour(dt); updateInfo(); drawMap(); }
 const clock = new THREE.Clock();
 const camDir = new THREE.Euler(0, 0, 0, 'YXZ');
 // PERF: adaptive resolution – if frames get slow, render slightly fewer pixels; raise it back when there is headroom
-let dynPR = null; const prMin = () => Math.max(0.85, (hq ? pixelRatio : Math.min(1, pixelRatio)) * 0.75), prMax = () => (hq ? pixelRatio : Math.min(1, pixelRatio));
+const prMin = () => Math.max(0.85, (hq ? pixelRatio : Math.min(1, pixelRatio)) * 0.75), prMax = () => (hq ? pixelRatio : Math.min(1, pixelRatio));
 function adaptRes(rawDt) {
   if (document.hidden || rawDt > 0.25) return; perfAcc += rawDt; perfN++; perfT += rawDt;
   if (perfT < 1.5) return; const avg = perfAcc / perfN; perfT = perfAcc = perfN = 0; if (dynPR === null) dynPR = renderer.getPixelRatio();
