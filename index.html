@@ -96,7 +96,7 @@ import { Tree as EZTree } from 'ez-tree';
 import { N8AOPass } from 'n8ao';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { mergeGeometries, deinterleaveGeometry } from 'three/addons/utils/BufferGeometryUtils.js';
 
 // ------------------------------------------------------------------
 // Units: model specified in millimetres in "plan" coords (X east, Y north, Z up).
@@ -332,7 +332,7 @@ const MAT = {
 
 for (const k of ['interior','ceiling','floor','tile','wallTile','whiteMatte','oak','oakDark','fabric','fabricGrey','fabricBlue','linen','rug','mirror','whiteGloss']) MAT[k].envMapIntensity = 0.55;
 // ---------------- helpers ----------------
-const world = new THREE.Group(); scene.add(world);
+const world = new THREE.Group(); world.name = 'world'; scene.add(world);
 const colliders = []; // [minx, maxx, minz, maxz] in three coords
 function addCollider(x0, y0, x1, y1) { // plan mm
   colliders.push([M(Math.min(x0, x1)), M(Math.max(x0, x1)), -M(Math.max(y0, y1)), -M(Math.min(y0, y1))]);
@@ -529,7 +529,7 @@ function trunk(parent, x, z, h, r0, r1, mat, lean = 0) {
   const g = new THREE.CylinderGeometry(r1, r0, h, 10, 4); g.translate(0, h / 2, 0);
   const m = new THREE.Mesh(g, mat); m.position.set(x, 0, z); m.rotation.z = lean; m.castShadow = m.receiveShadow = true; parent.add(m); return m;
 }
-const veg = new THREE.Group(); world.add(veg);
+const veg = new THREE.Group(); veg.name = 'veg'; world.add(veg);
 let seedCtr = 100;
 function tree(xmm, ymm, s = 1, type = 'A', far = false) {
   const x = M(xmm), z = -M(ymm), r = rng(seedCtr++);
@@ -819,32 +819,65 @@ function buildShell(parent, withColliders, movable) {
   box(-3500, 300, 0, 0, 4250, 120, V.deckGrey, { parent, uv: 1.6 });
 }
 // PERF: merge static meshes that share a material into one draw call each (same look, far fewer draw calls)
-function mergeStaticChildren(parent, { skip = new Set(), allowTransparent = false, onMerged } = {}) {
+// PERF: identical one-off materials (same colour, roughness, textures…) become one shared material, so their meshes can be merged too
+function dedupeMaterials(root, protectedMats) {
+  const canon = new Map(); let n = 0;
+  const sig = m => { const p = [m.type, m.side, m.transparent, m.opacity, m.alphaTest, m.depthWrite, m.vertexColors, m.flatShading, m.wireframe, m.fog, m.toneMapped];
+    for (const k of ['color', 'emissive', 'specularColor', 'sheenColor', 'attenuationColor']) if (m[k] && m[k].isColor) p.push(k + m[k].getHexString());
+    for (const k of ['roughness', 'metalness', 'emissiveIntensity', 'envMapIntensity', 'clearcoat', 'clearcoatRoughness', 'transmission', 'thickness', 'ior', 'sheen', 'specularIntensity', 'bumpScale', 'aoMapIntensity', 'lightMapIntensity']) if (m[k] !== undefined) p.push(k + (+m[k]).toFixed(4));
+    for (const k in m) { const v = m[k]; if (v && v.isTexture) p.push(k + v.uuid); }
+    if (m.normalScale) p.push('ns' + m.normalScale.x + ',' + m.normalScale.y); return p.join('|'); };
+  root.traverse(o => { if (!o.isMesh || Array.isArray(o.material)) return; const m = o.material;
+    if (!m || protectedMats.has(m) || m.onBeforeCompile.toString() !== THREE.Material.prototype.onBeforeCompile.toString() || m.userData && Object.keys(m.userData).length || m.isShaderMaterial) return;
+    const k = sig(m); if (!canon.has(k)) { canon.set(k, m); return; } const c = canon.get(k); if (c !== m) { o.material = c; n++; } });
+  return n;
+}
+function mergeStaticChildren(parent, { skip = new Set(), allowTransparent = false, deep = false, onMerged } = {}) {
+  parent.updateMatrixWorld(true); const inv = parent.matrixWorld.clone().invert();
   const groups = new Map();
-  for (const o of parent.children.slice()) {
-    if (!o.isMesh || o.isInstancedMesh || o.isSkinnedMesh || Array.isArray(o.material) || skip.has(o) || o.children.length) continue;
-    const m = o.material; if (!m || (m.transparent && !allowTransparent) || o.userData.mirror || o.customDepthMaterial || o.morphTargetInfluences) continue;
-    const g = o.geometry; if (!g.attributes.position || !g.attributes.normal) continue;
-    const key = [m.uuid, o.castShadow, o.receiveShadow, o.visible, !!g.index, Object.keys(g.attributes).sort().join(), o.renderOrder].join('|');
-    if (!groups.has(key)) groups.set(key, []); groups.get(key).push(o);
-  }
-  let n = 0;
+  const visit = (o, depth) => {
+    for (const c of o.children.slice()) {
+      if (skip.has(c) || !c.visible || c.isLight || c.isCamera || (c.constructor && c.constructor.name === 'Tree')) continue;
+      if (c.isMesh && !c.isInstancedMesh && !c.isSkinnedMesh && !Array.isArray(c.material) && !c.children.length) {
+        const m = c.material, g = c.geometry;
+        if (!m || (m.transparent && !allowTransparent) || m.transmission > 0 || c.userData.mirror || c.morphTargetInfluences || !g.attributes.position || !g.attributes.normal || g.isInstancedBufferGeometry) continue;
+        if (depth > 0 && typeof STRUCT_ALL !== 'undefined' && STRUCT_ALL.has(m)) continue;
+        const key = [m.uuid, c.castShadow, c.receiveShadow, !!g.index, Object.keys(g.attributes).sort().join(), c.renderOrder, c.customDepthMaterial ? c.customDepthMaterial.uuid : ''].join('|');
+        if (!groups.has(key)) groups.set(key, []); groups.get(key).push(c);
+      } else if (deep && c.children.length && !c.isInstancedMesh) visit(c, depth + 1);
+    }
+  };
+  visit(parent, 0);
+  let n = 0; const rel = new THREE.Matrix4();
   for (const list of groups.values()) {
     if (list.length < 2) continue;
-    const geos = list.map(o => { o.updateMatrix(); const g = o.geometry.clone(); g.clearGroups(); g.morphAttributes = {}; return g.applyMatrix4(o.matrix); });
+    const geos = list.map(o => { rel.multiplyMatrices(inv, o.matrixWorld); const g = o.geometry.clone(); if (Object.values(g.attributes).some(a => a.isInterleavedBufferAttribute)) deinterleaveGeometry(g); g.clearGroups(); g.morphAttributes = {}; return g.applyMatrix4(rel); });
     let mg = null; try { mg = mergeGeometries(geos, false); } catch (e) { } geos.forEach(g => g.dispose()); if (!mg) continue;
-    const mesh = new THREE.Mesh(mg, list[0].material); mesh.castShadow = list[0].castShadow; mesh.receiveShadow = list[0].receiveShadow; mesh.visible = list[0].visible; mesh.renderOrder = list[0].renderOrder;
-    if (list[0].userData.m0) mesh.userData.m0 = list[0].userData.m0;
-    parent.add(mesh); for (const o of list) parent.remove(o); if (onMerged) onMerged(mesh, list); n += list.length;
+    const f = list[0], mesh = new THREE.Mesh(mg, f.material); mesh.castShadow = f.castShadow; mesh.receiveShadow = f.receiveShadow; mesh.renderOrder = f.renderOrder; if (f.customDepthMaterial) mesh.customDepthMaterial = f.customDepthMaterial;
+    if (f.userData.m0) mesh.userData.m0 = f.userData.m0;
+    parent.add(mesh); for (const o of list) o.parent.remove(o); if (onMerged) onMerged(mesh, list); n += list.length;
   }
   return n;
 }
-const shellTpl = new THREE.Group(); buildShell(shellTpl, false, false); shellTpl.traverse(o => { if (o.isGroup && o !== shellTpl) mergeStaticChildren(o, { allowTransparent: true }); }); mergeStaticChildren(shellTpl, { allowTransparent: true });
-const shell = new THREE.Group(); world.add(shell);
+// many small instanced sets (grass tufts in flower beds) sharing geometry & material -> one instanced draw
+function mergeInstanced(parent) {
+  const groups = new Map();
+  for (const c of parent.children) if (c.isInstancedMesh && c.visible && !c.userData.noMerge) { const k = [c.geometry.uuid, c.material.uuid, c.castShadow, c.receiveShadow, !!c.instanceColor, c.customDepthMaterial ? c.customDepthMaterial.uuid : ''].join('|'); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(c); }
+  let n = 0; const m4 = new THREE.Matrix4(), col = new THREE.Color();
+  for (const list of groups.values()) {
+    if (list.length < 2) continue; const total = list.reduce((a, c) => a + c.count, 0); const f = list[0];
+    const im = new THREE.InstancedMesh(f.geometry, f.material, total); im.castShadow = f.castShadow; im.receiveShadow = f.receiveShadow; if (f.customDepthMaterial) im.customDepthMaterial = f.customDepthMaterial;
+    let k = 0; for (const c of list) { c.updateMatrix(); for (let i = 0; i < c.count; i++, k++) { c.getMatrixAt(i, m4); m4.premultiply(c.matrix); im.setMatrixAt(k, m4); if (c.instanceColor) { c.getColorAt(i, col); im.setColorAt(k, col); } } parent.remove(c); }
+    im.computeBoundingSphere(); parent.add(im); n += list.length;
+  }
+  return n;
+}
+const shellTpl = new THREE.Group(); buildShell(shellTpl, false, false); mergeStaticChildren(shellTpl, { allowTransparent: true, deep: true });
+const shell = new THREE.Group(); shell.name = 'shell'; world.add(shell);
 buildShell(shell, true, true);
 
 // ================= INTERIOR (our house only) =================
-const intr = new THREE.Group(); world.add(intr);
+const intr = new THREE.Group(); intr.name = 'intr'; world.add(intr);
 const I = (x0, y0, z0, x1, y1, z1, m, o = {}) => box(x0, y0, z0, x1, y1, z1, m, Object.assign({ parent: intr }, o));
 // interior wall lining (greige in living, white elsewhere) – thin skins on exterior wall faces
 function lining(x0, y0, x1, y1, m) { I(x0, y0, FFL, x1, y1, CEIL, m, { cast: false }); }
@@ -1078,7 +1111,7 @@ gltfLoader.load('plant.glb', g => { const s = g.scene; s.traverse(o => { if (o.i
 gltfLoader.load('vase.glb', g => { const s = g.scene; s.position.set(M(DX), M(FFL) + 0.775, -M(DY)); s.scale.setScalar(1.5); intr.add(s); });
 
 // ================= SITE & GARDEN =================
-const site = new THREE.Group(); world.add(site);
+const site = new THREE.Group(); site.name = 'site'; world.add(site);
 const S = (x0, y0, z0, x1, y1, z1, m, o = {}) => box(x0, y0, z0, x1, y1, z1, m, Object.assign({ parent: site }, o));
 // street (light grey asphalt like the visualisations) with dark curbs
 plane(20000, -60000, 26000, 80000, 8, V.asphalt, { parent: site, uv: 4 });
@@ -1092,16 +1125,18 @@ S(19500, -8000, 0, 19600, 4300, 120, V.curb); S(19500, 5900, 0, 19600, 9000, 120
 const neighbourOffsets = [];
 for (const dy of [-24000, 24000, 48000]) neighbourOffsets.push({ x: 0, y: dy, mirror: false });
 for (const dy of [-24000, 0, 24000, 48000]) neighbourOffsets.push({ x: 0, y: dy, mirror: true });
+const nbAll = new THREE.Group(); nbAll.name = 'neighbours'; world.add(nbAll);
 for (const o of neighbourOffsets) {
   const n = shellTpl.clone(true);
   if (!o.mirror) n.position.set(0, 0, -M(o.y));
   else { n.rotation.y = Math.PI; n.position.set(M(46000), 0, -M(o.y + 9000)); }
-  world.add(n);
+  nbAll.add(n);
   // their driveways & walkways
   if (!o.mirror) { plane(14000, 9000 + o.y, 19850, 14000 + o.y, 18, V.pavGrass, { parent: site, uv: 1.2 }); plane(14000, 4300 + o.y, 19850, 5900 + o.y, 18, V.concPav, { parent: site, uv: 1.2 }); }
   else { plane(26150, -5000 + o.y, 32000, 0 + o.y, 18, V.pavGrass, { parent: site, uv: 1.2 }); plane(26150, 3100 + o.y, 32000, 4700 + o.y, 18, V.concPav, { parent: site, uv: 1.2 }); }
   addCollider(o.mirror ? 32000 : 0, o.mirror ? -5000 + o.y : o.y, o.mirror ? 46000 : 14000, o.mirror ? 9000 + o.y : 14000 + o.y);
 }
+window.__mergedNb = mergeStaticChildren(nbAll, { deep: true, allowTransparent: true });
 // parked cars (simple, low detail) – one in our carport, one on a neighbour drive
 function car(x, y, rot, col) {
   const g = new THREE.Group(); const body = std({ color: col, roughness: 0.25, metalness: 0.6 });
@@ -1168,7 +1203,7 @@ function chunkInstanced(geo, mat, mats4, parent, cell = 12, setup) {
   const tiles = new Map(), v = new THREE.Vector3();
   for (const m of mats4) { v.setFromMatrixPosition(m); const k = Math.floor(v.x / cell) + ',' + Math.floor(v.z / cell); if (!tiles.has(k)) tiles.set(k, []); tiles.get(k).push(m); }
   const out = [];
-  for (const list of tiles.values()) { const im = new THREE.InstancedMesh(geo, mat, list.length); list.forEach((m, i) => im.setMatrixAt(i, m)); im.computeBoundingSphere(); if (setup) setup(im); parent.add(im); out.push(im); }
+  for (const list of tiles.values()) { const im = new THREE.InstancedMesh(geo, mat, list.length); list.forEach((m, i) => im.setMatrixAt(i, m)); im.computeBoundingSphere(); im.userData.noMerge = true; if (setup) setup(im); parent.add(im); out.push(im); }
   return out;
 }
 const ezCache = {};
@@ -1410,7 +1445,9 @@ async function warmUp() {
     hidden.forEach(o => o.visible = false);
   } catch (e) { console.warn('warmup', e); }
 }
-manager.onLoad = () => { const l = document.getElementById('loader'); if (!l) return; warmUp().then(() => { markShadow(2); l.style.opacity = 0; setTimeout(() => l.remove(), 700); }); };
+manager.onLoad = () => { const l = document.getElementById('loader');
+  try { mergeStaticChildren(intr, { deep: true, skip: new Set(intr.children.filter(o => intrItems.includes(o) || o.isLight)) }); } catch (e) { console.warn(e); }
+  if (!l) return; warmUp().then(() => { markShadow(2); l.style.opacity = 0; setTimeout(() => l.remove(), 700); }); };
 setTimeout(() => { const l = document.getElementById('loader'); if (l) { l.style.opacity = 0; setTimeout(() => l.remove(), 700); } }, 25000);
 
 // ================= POST: ambient occlusion (N8AO) + SMAA =================
@@ -1418,7 +1455,7 @@ var composer = null, aoPass = null, smaa = null;
 try {
   composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(innerWidth * renderer.getPixelRatio(), innerHeight * renderer.getPixelRatio(), { type: THREE.HalfFloatType }));
   aoPass = new N8AOPass(scene, camera, innerWidth, innerHeight);
-  Object.assign(aoPass.configuration, { aoRadius: 0.9, distanceFalloff: 0.35, intensity: 2.6, aoSamples: isTouch ? 8 : 16, denoiseSamples: isTouch ? 4 : 8, denoiseRadius: 10, halfRes: true, gammaCorrection: false, color: new THREE.Color(0x14100c) });
+  Object.assign(aoPass.configuration, { transparencyAware: false, aoRadius: 0.9, distanceFalloff: 0.35, intensity: 2.6, aoSamples: isTouch ? 8 : 16, denoiseSamples: isTouch ? 4 : 8, denoiseRadius: 10, halfRes: true, gammaCorrection: false, color: new THREE.Color(0x14100c) });
   composer.addPass(aoPass);
   composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.14, 0.5, 1.8));
   composer.addPass(new OutputPass());
@@ -1703,9 +1740,9 @@ const sedumMesh = []; shell.traverse(o => { if (o.isMesh && o.material === V.sed
 const roofBitumen = new THREE.MeshStandardMaterial({ color: 0x2b2d30, roughness: 0.9 });
 const carportParts = []; { const b = new THREE.Box3(), c = new THREE.Vector3(); shell.updateMatrixWorld(true); shell.children.forEach(o => { if (o === facade) return; b.setFromObject(o); b.getCenter(c); if (c.x > 7.9 && c.x < 14.2 && c.z < -8.95 && c.z > -14.2 && c.y > 0.02 && o.material !== V.renderGrey) carportParts.push(o); }); }
 const screedMat = new THREE.MeshStandardMaterial({ color: 0x8f8c86, roughness: 1, envMapIntensity: 0.4 }), grayPlaster = new THREE.MeshStandardMaterial({ color: 0x9c988f, roughness: 1, envMapIntensity: 0.4 });
-const STRUCT = new Set([V.wallIn, V.wallWhite, V.ceiling]); const FLOOR = new Set([V.oak, V.tileGrey]);
+const STRUCT = new Set([V.wallIn, V.wallWhite, V.ceiling]); const FLOOR = new Set([V.oak, V.tileGrey]); var STRUCT_ALL = new Set([...STRUCT, ...FLOOR]);
 const intrItems = intr.children.slice();
-{ const skip = new Set([...sedumMesh, ...carportParts, facade]); shell.traverse(o => { if (o.parent !== shell && o.isMesh) skip.add(o); }); window.__mergedShell = mergeStaticChildren(shell, { skip }); }
+{ const skip = new Set([...sedumMesh, ...carportParts, facade]); const prot = new Set([...Object.values(V), ...Object.values(MAT), lampMat, roofBitumen, ...sedumMesh.map(o => o.material)].filter(Boolean)); shell.children.forEach(c => { if (!skip.has(c)) dedupeMaterials(c, prot); }); window.__mergedShell = mergeStaticChildren(shell, { skip, deep: true }); }
 const STANDARDS = [
   { k: 'shell', n: 'Hrubá stavba', p: 'základ', d: 'Shell & core: základy, obvodové stěny, strop, rozvody rekuperace, střecha bez ozelenění, fasáda, okna, přípojky.' },
   { k: 'white', n: 'White box', p: '+ 1 000 000 Kč', d: 'Navíc podlahové topení, anhydritová podlaha, sádrové omítky, rozvody elektro bez koncových prvků.' },
@@ -1846,16 +1883,20 @@ let _glassT = 0; document.getElementById('sun').addEventListener('change', () =>
 }
 
 // PERF: merge static interior pieces (furniture, partitions, details) per material
+const PROTECTED_MATS = new Set([...Object.values(V), ...Object.values(MAT), lampMat, roofBitumen, screedMat, grayPlaster].filter(Boolean));
+window.__deduped = [dedupeMaterials(intr, PROTECTED_MATS), dedupeMaterials(site, PROTECTED_MATS)];
 { const doorParts = new Set(); doors.forEach(d => d.obj && d.obj.traverse(o => doorParts.add(o)));
   const notListed = new Set(intr.children.filter(o => !intrItems.includes(o)));            // keep anything setStandard doesn't manage untouched
-  window.__merged = mergeStaticChildren(intr, { skip: new Set([...doorParts, ...notListed, ...intr.children.filter(o => o.material === V.mirror)]), onMerged: (mesh, list) => { intrItems.push(mesh); for (const o of list) { const k = intrItems.indexOf(o); if (k >= 0) intrItems.splice(k, 1); } } }); }
+  window.__merged = mergeStaticChildren(intr, { deep: true, skip: new Set([...doorParts, ...notListed, ...intr.children.filter(o => o.material === V.mirror)]), onMerged: (mesh, list) => { intrItems.push(mesh); for (const o of list) { const k = intrItems.indexOf(o); if (k >= 0) intrItems.splice(k, 1); } } }); }
+// PERF: same idea outdoors – flower-bed tufts, paving, fences, bollards, lamp posts
+window.__mergedOut = [mergeInstanced(veg), mergeStaticChildren(site, { deep: true }), mergeStaticChildren(world, { skip: new Set([intr, shell, veg, site]) })];
 function features(dt) { stepTour(dt); updateInfo(); drawMap(); }
 
 // ================= LOOP =================
 const clock = new THREE.Clock();
 const camDir = new THREE.Euler(0, 0, 0, 'YXZ');
 // PERF: adaptive resolution – if frames get slow, render slightly fewer pixels; raise it back when there is headroom
-let dynPR = null; const prMin = () => Math.max(0.75, (hq ? pixelRatio : Math.min(1, pixelRatio)) * 0.6), prMax = () => (hq ? pixelRatio : Math.min(1, pixelRatio));
+let dynPR = null; const prMin = () => Math.max(0.85, (hq ? pixelRatio : Math.min(1, pixelRatio)) * 0.75), prMax = () => (hq ? pixelRatio : Math.min(1, pixelRatio));
 function adaptRes(rawDt) {
   if (document.hidden || rawDt > 0.25) return; perfAcc += rawDt; perfN++; perfT += rawDt;
   if (perfT < 1.5) return; const avg = perfAcc / perfN; perfT = perfAcc = perfN = 0; if (dynPR === null) dynPR = renderer.getPixelRatio();
