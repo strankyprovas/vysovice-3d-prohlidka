@@ -670,6 +670,26 @@ function usePH(m, id, rx, ry = rx, extra = {}) {
   m.map = tex('' + id + '_diff.jpg', rx, ry); m.normalMap = tex('' + id + '_nor.jpg', rx, ry, false); m.roughnessMap = tex('' + id + '_rough.jpg', rx, ry, false);
   m.bumpMap = null; m.roughness = 1; Object.assign(m, extra); m.needsUpdate = true;
 }
+// anti-tiling for large surfaces: low-frequency tone variation + (for isotropic textures) a second, offset/rotated sample blended by noise
+function antiTile(m, strength = 0.12, dual = false) {
+  m.onBeforeCompile = sh => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', `
+      #ifdef USE_MAP
+        vec2 atUv = vMapUv;
+        vec2 atI = floor(atUv * 0.21), atF = fract(atUv * 0.21); atF = atF * atF * (3.0 - 2.0 * atF);
+        #define ATH(p) fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453)
+        float atN = mix(mix(ATH(atI), ATH(atI + vec2(1, 0)), atF.x), mix(ATH(atI + vec2(0, 1)), ATH(atI + vec2(1, 1)), atF.x), atF.y);
+        vec2 atI2 = floor(atUv * 0.07), atF2 = fract(atUv * 0.07); atF2 = atF2 * atF2 * (3.0 - 2.0 * atF2);
+        float atN2 = mix(mix(ATH(atI2), ATH(atI2 + vec2(1, 0)), atF2.x), mix(ATH(atI2 + vec2(0, 1)), ATH(atI2 + vec2(1, 1)), atF2.x), atF2.y);
+        vec4 sampledDiffuseColor = texture2D(map, atUv);
+        ${dual ? `vec4 atB = texture2D(map, mat2(0.8, -0.6, 0.6, 0.8) * atUv + vec2(0.37, 0.71));
+        sampledDiffuseColor = mix(sampledDiffuseColor, atB, smoothstep(0.3, 0.7, atN));` : ''}
+        sampledDiffuseColor.rgb *= 1.0 + (atN2 - 0.5) * ${(strength * 2).toFixed(3)} + (atN - 0.5) * ${strength.toFixed(3)};
+        diffuseColor *= sampledDiffuseColor;
+      #endif`);
+  };
+  m.customProgramCacheKey = () => 'at' + strength + dual; m.needsUpdate = true;
+}
 usePH(V.renderWhite, 'painted_plaster_wall', 0.6, 0.6, { normalScale: new THREE.Vector2(0.7, 0.7) });
 usePH(V.oak, 'laminate_floor_02', 0.88, 0.88, { roughness: 0.9 });
 usePH(V.marble, 'marble_01', 1, 1, { roughness: 0.6 });
@@ -680,6 +700,7 @@ usePH(V.concPav, 'patio_tiles', 0.56, 0.56);
 usePH(V.gravel, 'gravel', 0.4, 0.4);
 usePH(V.asphalt, 'asphalt_02', 1.33, 1.33, { envMapIntensity: 0.4 });
 usePH(MAT.bark, 'bark_willow_02', 1, 2);
+antiTile(V.renderWhite, 0.05, true); antiTile(V.oak, 0.1); antiTile(V.deckDark, 0.14); antiTile(V.deckGrey, 0.12); antiTile(V.concPav, 0.16); antiTile(V.asphalt, 0.18, true); antiTile(V.gravel, 0.15, true);
 for (const k of ['wallIn', 'wallWhite', 'ceiling', 'oak', 'tileGrey', 'walnut', 'taupe', 'taupeLight', 'white', 'sofa', 'cream', 'drape', 'rug', 'door', 'mirror']) V[k].envMapIntensity = 0.5;
 
 // ---------- shell builder (exterior) ----------
@@ -1117,14 +1138,43 @@ plane(-1900, 4700, -400, 8900, 14, MAT.mulch, { parent: site });
 // trees: one big overhanging tree in the garden + garden trees + row of trees behind the site
 // ---- realistic procedural trees (EZ-Tree, MIT) ----
 const ezCache = {};
-function ezVariant(preset, seed) {
-  const key = preset + seed; if (ezCache[key]) return ezCache[key];
-  const t = new EZTree(); t.loadPreset(preset); t.options.seed = seed; t.generate();
+// gentle wind for generated trees & bushes: whole crown sways, leaves flutter
+function ezWind(mat, norm, leaf) {
+  mat.onBeforeCompile = sh => {
+    sh.uniforms.uTime = windTime; sh.uniforms.uNorm = { value: norm };
+    sh.vertexShader = 'uniform float uTime; uniform float uNorm;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+      #ifdef USE_INSTANCING
+        vec4 wpW = modelMatrix * instanceMatrix * vec4(transformed, 1.0);
+      #else
+        vec4 wpW = modelMatrix * vec4(transformed, 1.0);
+      #endif
+      float hW = clamp(transformed.y / uNorm, 0.0, 1.3);
+      float phW = wpW.x * 0.15 + wpW.z * 0.12;
+      float swW = (sin(uTime * 1.1 + phW) * 0.6 + sin(uTime * 2.3 + phW * 1.7) * 0.25) * hW * hW * uNorm * 0.022;
+      transformed.x += swW; transformed.z += swW * 0.6;
+      ${leaf ? 'transformed += normal * sin(uTime * 7.0 + transformed.x * 0.9 + transformed.z * 0.7) * uNorm * 0.0012 * hW;' : ''}`);
+  };
+  mat.customProgramCacheKey = () => 'ezw' + norm.toFixed(1) + (leaf ? 'L' : 'B');
+}
+function ezVariant(preset, seed, tweak) {
+  const key = preset + seed + (tweak ? 'T' : ''); if (ezCache[key]) return ezCache[key];
+  const t = new EZTree(); t.loadPreset(preset); t.options.seed = seed; if (tweak) tweak(t.options); t.generate();
+  const b0 = new THREE.Box3().setFromObject(t); const H = b0.max.y - b0.min.y;
   t.traverse(o => { if (!o.isMesh) return; const m = o.material;
     const n = new THREE.MeshStandardMaterial({ map: m.map, color: m.color, alphaTest: m.alphaTest || 0, side: m.alphaTest ? THREE.DoubleSide : THREE.FrontSide, roughness: 0.85, normalMap: m.normalMap || null, envMapIntensity: 0.6 });
-    if (m.alphaTest) { n.color.multiplyScalar(0.92); o.customDepthMaterial = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: m.map, alphaTest: 0.5 }); }
+    if (m.alphaTest) { n.color.multiplyScalar(0.92); o.customDepthMaterial = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: m.map, alphaTest: 0.5 }); ezWind(o.customDepthMaterial, H, true); }
+    ezWind(n, H, !!m.alphaTest);
     o.material = n; o.castShadow = true; o.receiveShadow = true; });
-  const b = new THREE.Box3().setFromObject(t); t.userData.h = b.max.y - b.min.y; ezCache[key] = t; return t;
+  t.userData.h = H; ezCache[key] = t; return t;
+}
+// many bushes of one kind as instanced meshes (hedges, shrubs) – pts: [xmm, ymm, heightM, rot, widthFactor]
+function ezBushes(preset, seed, pts, tweak) {
+  if (!pts.length) return; const src = ezVariant(preset, seed, tweak); src.updateMatrixWorld(true);
+  const o = new THREE.Object3D(), m4 = new THREE.Matrix4();
+  src.traverse(mesh => { if (!mesh.isMesh) return;
+    const im = new THREE.InstancedMesh(mesh.geometry, mesh.material, pts.length); im.customDepthMaterial = mesh.customDepthMaterial; im.castShadow = true; im.receiveShadow = true;
+    pts.forEach(([x, y, h, r, w, yo], i) => { const s = h / src.userData.h; o.position.set(M(x), yo || 0, -M(y)); o.rotation.set(0, r, 0); o.scale.set(s * (w || 1), s, s * (w || 1)); o.updateMatrix(); m4.multiplyMatrices(o.matrix, mesh.matrixWorld); im.setMatrixAt(i, m4); });
+    im.frustumCulled = false; veg.add(im); });
 }
 function ezTree(xmm, ymm, preset, heightM, seed, rot = 0) {
   const src = ezVariant(preset, seed); const t = src.clone(); t.scale.setScalar(heightM / src.userData.h); t.rotation.y = rot; t.position.set(M(xmm), 0, -M(ymm)); veg.add(t); addCollider(xmm - 250, ymm - 250, xmm + 250, ymm + 250);
@@ -1153,10 +1203,18 @@ function hedge(x0, y0, x1, y1, h = 1800) {
   mesh.castShadow = true; mesh.receiveShadow = true; mesh.customDepthMaterial = leafDepth(leafTexC, 'H'); garden.add(mesh);
 }
 function hedgeV(x0, y0, x1, y1, h = 1500) { hedge(x0, y0, x1, y1, h); }
-hedge(1000, 15800, 19300, 16400, 1500); hedge(-17000, -8300, 19300, -7700, 1500);
+{ // informal hedges between plots + shrubs along the back fence (generated bushes)
+  const lite = isTouch || location.search.includes('lite'); const step = lite ? 1300 : 800; const r = rng(5150);
+  const rowA = [], rowB = [], rowC = [];
+  for (let x = 1300; x < 19100; x += step) (r() < 0.5 ? rowA : rowB).push([x + (r() - 0.5) * 200, 16100 + (r() - 0.5) * 150, 1.45 + r() * 0.35, r() * 6.28, 0.85]);
+  for (let x = -16700; x < 19100; x += step) (r() < 0.5 ? rowA : rowB).push([x + (r() - 0.5) * 200, -8000 + (r() - 0.5) * 150, 1.45 + r() * 0.35, r() * 6.28, 0.85]);
+  for (const y of [-6000, -2500, 0, 3500, 6000, 9000, 12000, 14500]) rowC.push([-16100 + (r() - 0.5) * 400, y + (r() - 0.5) * 600, 1.7 + r() * 0.6, r() * 6.28, 1]);
+  const light = o => { o.branch.children[0] = 5; o.leaves.count = 10; };
+  ezBushes('Bush 1', 71, rowA, light); ezBushes('Bush 2', 72, rowB, light); ezBushes('Bush 3', 73, rowC);
+  addCollider(1000, 15750, 19350, 16450); addCollider(-17000, -8350, 19350, -7650);
+}
 for (const [y0] of [[15800], [-8300]]) S(-17000, y0, 0, 1000, y0 + 40, 1500, std({ color: 0x4a4e52, roughness: 0.6, metalness: 0.4, transparent: true, opacity: 0.35 }));
 S(-17060, -8300, 0, -17000, 16400, 1500, std({ color: 0x4a4e52, roughness: 0.6, metalness: 0.4, transparent: true, opacity: 0.35 }), { collide: true });
-for (const [x, y] of [[-16000, -6000], [-16000, 0], [-16000, 6000], [-16000, 12000]]) shrub(x, y, 1.3, leafTexC, 'C');
 
 // ---------- dense lawn that travels with the camera (wraps around it) ----------
 {
@@ -1674,6 +1732,60 @@ const _origFollow = followSky; followSky = function () { _origFollow(); photoSky
 alignPhotoSky(15);
 document.getElementById('sun').addEventListener('input', e => alignPhotoSky(parseFloat(e.target.value)));
 let _glassT = 0; document.getElementById('sun').addEventListener('change', () => { clearTimeout(_glassT); _glassT = setTimeout(() => updateMirrors(), 300); });
+// ---------- lived-in details: books, textiles, dishes, towels, shoes, coats, terrace planters ----------
+{
+  const P = (c, r = 0.8, extra = {}) => new THREE.MeshStandardMaterial(Object.assign({ color: c, roughness: r, envMapIntensity: 0.5 }, extra));
+  const knit = P(0xb9a693, 1, { map: fabricTex }), knit2 = P(0x8f9b8a, 1, { map: fabricTex }), towelW = P(0xf1efea, 1, { map: fabricTex }), towelG = P(0xa7b2a4, 1, { map: fabricTex }), towelS = P(0xcdbfb0, 1, { map: fabricTex });
+  const ceramic = P(0xf3f1ec, 0.25), stoneware = P(0x6f6a64, 0.5), glassM = new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.05, transparent: true, opacity: 0.25, envMapIntensity: 1.5 });
+  const add = (geo, mat, x, y, z, ry = 0, rx = 0, rz = 0) => { const m = new THREE.Mesh(geo, mat); m.position.set(M(x), M(z), -M(y)); m.rotation.set(rx, ry, rz); m.castShadow = true; m.receiveShadow = true; intr.add(m); return m; };
+  const rb = (w, h, d, r = 0.01) => new RoundedBoxGeometry(M(w), M(h), M(d), 2, r);
+  // books (stacks and rows)
+  const bookCols = [0x7a3b2e, 0x2f4a5c, 0xd8cdb8, 0x4f6b4a, 0x9a7b4f, 0x23262b, 0xb85c3c, 0xe6e1d6];
+  function bookStack(x, y, z, n, rot = 0, seed = 1) { const r = rng(seed); let h = 0; for (let i = 0; i < n; i++) { const t = 18 + r() * 22, w = 150 + r() * 70, d = 210 + r() * 50; add(rb(w, t, d, 0.004), P(bookCols[(r() * bookCols.length) | 0], 0.7), x + (r() - 0.5) * 20, y + (r() - 0.5) * 20, z + h + t / 2, rot + (r() - 0.5) * 0.25); h += t; } return h; }
+  function bookRow(x0, y, z, len, seed = 2, alongX = true) { const r = rng(seed); let p = 0; while (p < len) { const t = 20 + r() * 30, hh = 190 + r() * 70, d = 140 + r() * 40; alongX ? add(rb(t, hh, d, 0.004), P(bookCols[(r() * bookCols.length) | 0], 0.7), x0 + p + t / 2, y, z + hh / 2) : add(rb(d, hh, t, 0.004), P(bookCols[(r() * bookCols.length) | 0], 0.7), x0, y + p + t / 2, z + hh / 2); p += t + 2; } }
+  // --- living room ---
+  bookStack(3780, 2600, FFL + 470, 3, 0.4, 11);                                                     // books on the coffee table
+  add(new THREE.CylinderGeometry(0.07, 0.07, 0.11, 24), P(0xe9e3d8, 0.4), 4040, 2850, FFL + 525);  // candle
+  add(new THREE.CylinderGeometry(0.11, 0.08, 0.05, 28), stoneware, 3150, 2350, FFL + 425);       // bowl on the small table
+  add(rb(520, 40, 1150, 0.03), knit, 5250, 3300, FFL + 520, 0.25, 0, 0.12);                       // throw blanket on the sofa
+  add(rb(420, 140, 420, 0.06), knit2, 3550, 1150, FFL + 590, 0.3);                                  // extra cushion
+  { const b = add(new THREE.CylinderGeometry(0.2, 0.17, 0.42, 24, 1, true), P(0x8b6f52, 0.9, { side: THREE.DoubleSide }), 4500, 4250, FFL + 210); // basket with blankets
+    add(rb(300, 120, 300, 0.05), knit, 4500, 4250, FFL + 390, 0.5); }
+  // --- kitchen ---
+  { add(new THREE.CylinderGeometry(0.15, 0.1, 0.07, 28), ceramic, 820, 6900, KZ + 35);            // fruit bowl
+    const r = rng(31); for (let i = 0; i < 6; i++) add(new THREE.SphereGeometry(0.038, 14, 10), P([0xd23a2a, 0xe8a628, 0x8cb83a][i % 3], 0.5), 820 + (r() - 0.5) * 140, 6900 + (r() - 0.5) * 140, KZ + 80 + r() * 20); }
+  { const k = add(new THREE.CylinderGeometry(0.075, 0.09, 0.2, 24), P(0x2b2d30, 0.35, { metalness: 0.6 }), 2750, 8250, KZ + 100); add(new THREE.CylinderGeometry(0.1, 0.1, 0.012, 24), P(0x18191b, 0.5), 2750, 8250, KZ + 6); } // kettle
+  add(rb(420, 22, 280, 0.01), V.walnut, 1350, 8230, KZ + 11, 0.1);                               // cutting board
+  for (const [x, c] of [[3050, 0x5a6b3a], [3120, 0x8a5a2a]]) add(new THREE.CylinderGeometry(0.03, 0.035, 0.26, 16), P(c, 0.2, { transparent: true, opacity: 0.85 }), x, 8300, KZ + 130); // oil & vinegar
+  for (let i = 0; i < 3; i++) add(new THREE.CylinderGeometry(0.035, 0.03, 0.1, 16, 1, true), glassM, 600 + i * 90, 7600, KZ + 50); // glasses
+  // --- dining table: placemats & cups ---
+  for (const [x, y, r] of [[DX, DY - 380, 0], [DX, DY + 380, Math.PI], [DX + 380, DY, -Math.PI / 2]]) { add(new THREE.CylinderGeometry(0.15, 0.15, 0.004, 32), P(0xd9cfc2, 1), x, y, FFL + 775); add(new THREE.CylinderGeometry(0.11, 0.1, 0.015, 28), ceramic, x, y, FFL + 783); }
+  // --- bedroom ---
+  add(rb(560, 30, 1820, 0.02), knit2, 7050, 7200, FFL + 585);                                      // blanket across the foot of the bed
+  bookStack(8720, 5880, FFL + 500, 2, 0.3, 41);                                                    // books on the nightstand
+  for (const dx of [-60, 60]) add(rb(100, 40, 260, 0.02), P(0xd8cfc4, 1), 6550 + dx, 6050, FFL + 20, 0.2); // slippers
+  // --- kids' rooms: books & laptop on the desks, toy box ---
+  bookRow(7800, 640, FFL + 750, 300, 51); bookRow(11150, 640, FFL + 750, 280, 52);
+  { const l = add(rb(330, 15, 230, 0.006), P(0xb8bbbe, 0.3, { metalness: 0.7 }), 8400, 860, FFL + 758); const s = add(rb(330, 220, 10, 0.006), P(0x1a1b1d, 0.2), 8400, 760, FFL + 870, 0, -0.25); }
+  add(rb(500, 350, 350, 0.02), P(0xc7d3dc, 0.7), 9200, 3700, FFL + 175); add(rb(480, 340, 330, 0.02), P(0xe7d7b7, 0.7), 13200, 1100, FFL + 170);
+  // --- bathroom: towels, mat, soap ---
+  for (const [x, m] of [[10230, towelW], [10560, towelG]]) add(rb(280, 620, 40, 0.02), m, x, 8445, FFL + 1100);
+  for (let i = 0; i < 3; i++) add(rb(300, 70, 220, 0.03), [towelW, towelS, towelG][i], 11290, 7880 - 0, FFL + 845 + i * 70);
+  add(rb(650, 12, 450, 0.01), towelS, 10150, 7600, FFL + 6);                                        // bath mat
+  add(new THREE.CylinderGeometry(0.03, 0.03, 0.16, 16), P(0x2b2d30, 0.3), 11480, 7000, FFL + 960); // soap dispenser
+  add(new THREE.CylinderGeometry(0.055, 0.055, 0.1, 20), towelW, 11760, 7500, FFL + 650, 0, 0, Math.PI / 2); // toilet paper (WC)
+  // --- entrance: shoes, coats, doormat ---
+  add(rb(700, 10, 500, 0.005), P(0x4a4038, 1), 13100, 5150, FFL + 5);                               // doormat
+  const shoeCols = [0x2d2a27, 0xe9e6e0, 0x6b4a33, 0x3a4c66];
+  [[12150, 4780], [12420, 4800], [12700, 4770]].forEach(([x, y], i) => { for (const dx of [-55, 55]) { add(rb(95, 80, 270, 0.03), P(shoeCols[i % 4], 0.7), x + dx, y, FFL + 40, 0.05); } });
+  for (const [x, c] of [[12165, 0x3d4552], [12565, 0xb39b7f], [12965, 0x6a6f5e]]) { add(rb(300, 760, 70, 0.035), P(c, 0.95, { map: fabricTex }), x, 4440, FFL + 1270, 0, 0.06); }
+  // --- terrace: anthracite planters with bushes, lantern ---
+  const potGeo = new THREE.CylinderGeometry(0.26, 0.21, 0.5, 28), soil = P(0x3a2c22, 1);
+  for (const [x, y] of [[-450, 520], [-450, 3950], [-2800, 480]]) { add(potGeo, V.anth, x, y, 120 + 250); add(new THREE.CylinderGeometry(0.24, 0.24, 0.02, 24), soil, x, y, 120 + 470); }
+  ezBushes('Bush 3', 77, [[-450, 520, 0.85, 0.3, 1, 0.6], [-450, 3950, 0.9, 1.7, 1, 0.6], [-2800, 480, 0.8, 2.9, 1, 0.6]]);
+  { const lan = add(new THREE.CylinderGeometry(0.1, 0.1, 0.32, 6), P(0x2b2d30, 0.4, { metalness: 0.5, transparent: true, opacity: 0.6 }), -1700, 2600, 120 + 300 + 160); add(new THREE.CylinderGeometry(0.03, 0.03, 0.1, 12), lampMat, -1700, 2600, 120 + 300 + 120); }
+}
+
 function features(dt) { stepTour(dt); updateInfo(); drawMap(); }
 
 // ================= LOOP =================
